@@ -21,10 +21,13 @@ export default function ConfirmActionCard({
   action,
   resolution,
   onResolve,
+  previewUrl,
 }: {
   action: ConfirmAction;
   resolution?: ActionResolution;
   onResolve: (id: string, resolution: ActionResolution) => void;
+  /** A thumbnail for action.imageHash, if the uploaded image is still available in this browser session. */
+  previewUrl?: string;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
 
@@ -109,6 +112,11 @@ export default function ConfirmActionCard({
           </p>
         </div>
 
+        {previewUrl && (
+          // eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset
+          <img src={previewUrl} alt="" className="mb-3 h-28 w-full rounded-[var(--db-radius-card)] object-cover" />
+        )}
+
         <dl className="mb-3 space-y-1.5 text-[14px]">
           <div className="flex justify-between gap-3">
             <dt style={{ color: "var(--db-text-secondary)" }}>Campaign / ad set</dt>
@@ -174,6 +182,10 @@ export default function ConfirmActionCard({
       <p className="mb-2 text-sm font-semibold" style={{ color: "var(--db-text-primary)" }}>
         ⚠️ Confirm this change to your Meta ad account
       </p>
+      {previewUrl && (
+        // eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset
+        <img src={previewUrl} alt="" className="mb-2 h-28 w-full rounded-[var(--db-radius-card)] object-cover" />
+      )}
       <p className="mb-3 text-sm" style={{ color: "var(--db-text-secondary)" }}>
         {action.summary}
       </p>

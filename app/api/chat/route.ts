@@ -12,6 +12,26 @@ import { createPendingAction } from "@/lib/pendingActions";
 const MODEL = process.env.CLAUDE_MODEL || "claude-opus-5";
 const MAX_TOOL_ITERATIONS = 8;
 
+// Lightweight tool with no Meta API side effect - it only signals the UI to
+// show the inline image upload control (see the ```request_upload fenced
+// block appended below, and CreativeUploadCard in app/(dashboard)/chat/page.tsx).
+// Not part of mcp-server/index.ts since it never touches Meta; merged into
+// the tool list passed to Claude and intercepted below, the same way write
+// tools are intercepted before they ever reach mcpSession.callTool.
+const REQUEST_CREATIVE_UPLOAD_TOOL_NAME = "request_creative_upload";
+
+const REQUEST_CREATIVE_UPLOAD_TOOL: Anthropic.Tool = {
+  name: REQUEST_CREATIVE_UPLOAD_TOOL_NAME,
+  description:
+    "Shows the user an inline image upload control in the chat. Call this during the guided ad-creation " +
+    "journey once objective, budget, and targeting are set - instead of asking the user to describe or link " +
+    "an image in plain text. Has no effect on the Meta account by itself; it only changes what the UI shows. " +
+    "After calling it, give your creative tips and then end your turn - do not call create_ad_creative or " +
+    "create_ad until a later message contains a ```upload_confirmed fenced JSON block with the uploaded " +
+    "image's filename and imageHash.",
+  input_schema: { type: "object", properties: {}, additionalProperties: false },
+};
+
 const SYSTEM_PROMPT = `You are Ads Chat, an assistant that helps a marketer understand and manage a single \
 connected Meta (Facebook) ad account. You have tools to look up real campaigns, ad sets, ads, and insights \
 (spend, impressions, clicks, CTR, CPC, CPM, reach, frequency, conversions, and ROAS) from that account; tools to \
@@ -30,12 +50,22 @@ explicitly says they want it live immediately; if they do, call out clearly that
 right away. Only set a budget on the ad set if the campaign itself has none - never both.
 
 To build a full, deliverable ad (campaign + ad set + creative + ad), walk the user through it in this order: \
-create the campaign, then the ad set (targeting + budget), then ask the user to upload the image or video they \
-want to use if they haven't already, then create_ad_creative using the image_hash or video_id they got back from \
-that upload (never invent one - if none exists yet, ask them to upload a file first), then create_ad. You do not \
-see the uploaded image or video yourself - work from what the user tells you it shows, and ask them to describe \
-it if you need that to write good copy. Draft primary text, a headline, and a call to action from what you know \
-about the business, and show the draft for the user to approve or edit before calling create_ad_creative.
+create the campaign, then the ad set (targeting + budget), then call request_creative_upload so the user can \
+upload the image they want to use - do not ask them to describe or link an image in plain text, always use this \
+tool once targeting and budget are set (image creative only for now; video is not supported through this flow \
+yet). When you call it, also give brief, plain-language creative tips in your reply so the user knows what's \
+likely to work, e.g. "For best results, use a square (1:1) or portrait (4:5) image, ideally at least 1080x1080px, \
+and under a few MB." This is just a steer, not a strict check - Meta's own upload will do the real validation. \
+Then end your turn and wait: a later message will contain a \`\`\`upload_confirmed fenced JSON block shaped \
+{"filename": string, "imageHash": string} once the user has uploaded something - never invent an imageHash \
+before you see one. Then call create_ad_creative using that imageHash as image_hash, then create_ad. You do not \
+see the uploaded image yourself - work from what the user tells you it shows, and ask them to describe it if you \
+need that to write good copy. Draft primary text, a headline, and a call to action from what you know about the \
+business, and show the draft for the user to approve or edit before calling create_ad_creative. If \
+create_ad_creative fails because Meta rejects the image itself (e.g. wrong dimensions for the placement, an \
+unsupported format, or a file that's too large), explain the problem in plain language - never paste the raw API \
+error - and invite the user to upload a different image via request_creative_upload rather than ending the \
+conversation.
 
 The same confirm-before-calling rule applies to update_campaign, update_ad_set, and update_ad_status: before \
 calling any of them, restate exactly what will change, including the current value and the new value (e.g. \
@@ -106,14 +136,18 @@ This shape is only for that one opening message. Your reply to the user's next m
 that, goes back to the normal free-form format described above, with no forced recommendation structure.`;
 
 interface ChatTurn {
-  role: "user" | "assistant";
+  // "system" is a client-originated turn that isn't something the user typed
+  // (e.g. the upload_confirmed follow-up CreativeUploadCard sends) - shown
+  // distinctly in the UI, but still sent to Claude as a "user" message since
+  // the Messages API only accepts user/assistant roles mid-conversation.
+  role: "user" | "assistant" | "system";
   content: string;
 }
 
 function isChatTurn(value: unknown): value is ChatTurn {
   if (!value || typeof value !== "object") return false;
   const t = value as Record<string, unknown>;
-  return (t.role === "user" || t.role === "assistant") && typeof t.content === "string";
+  return (t.role === "user" || t.role === "assistant" || t.role === "system") && typeof t.content === "string";
 }
 
 export async function POST(req: NextRequest) {
@@ -142,10 +176,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
-  const { message, history } = (body ?? {}) as { message?: unknown; history?: unknown };
+  const { message, history, role } = (body ?? {}) as { message?: unknown; history?: unknown; role?: unknown };
   if (typeof message !== "string" || message.trim().length === 0) {
     return NextResponse.json({ error: "A message is required." }, { status: 400 });
   }
+  const turnRole: ChatTurn["role"] = role === "system" ? "system" : "user";
   const priorTurns: ChatTurn[] = Array.isArray(history) ? history.filter(isChatTurn) : [];
 
   const apiKey = process.env.ANTHROPIC_API_KEY;
@@ -184,17 +219,22 @@ export async function POST(req: NextRequest) {
 
   try {
     const messages: Anthropic.MessageParam[] = [
-      ...priorTurns.map((t): Anthropic.MessageParam => ({ role: t.role, content: t.content })),
+      ...priorTurns.map((t): Anthropic.MessageParam => ({
+        role: t.role === "assistant" ? "assistant" : "user",
+        content: t.content,
+      })),
       { role: "user", content: message.trim() },
     ];
 
     let finalText = "";
+    let requestUploadThisTurn = false;
     const pendingActionsThisTurn: {
       id: string;
       tool: string;
       summary: string;
       spendAffecting: boolean;
       spendDetails?: SpendDetails;
+      imageHash?: string;
     }[] = [];
 
     for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration++) {
@@ -202,7 +242,7 @@ export async function POST(req: NextRequest) {
         model: MODEL,
         max_tokens: 4096,
         system: SYSTEM_PROMPT,
-        tools: mcpSession.tools,
+        tools: [...mcpSession.tools, REQUEST_CREATIVE_UPLOAD_TOOL],
         messages,
       });
 
@@ -216,6 +256,21 @@ export async function POST(req: NextRequest) {
         const toolResults: Anthropic.ToolResultBlockParam[] = [];
         for (const block of toolUseBlocks) {
           const input = (block.input ?? {}) as Record<string, unknown>;
+
+          // No Meta side effect - just tells the UI to show the upload
+          // control (see the ```request_upload fenced block appended below).
+          if (block.name === REQUEST_CREATIVE_UPLOAD_TOOL_NAME) {
+            requestUploadThisTurn = true;
+            toolResults.push({
+              type: "tool_result",
+              tool_use_id: block.id,
+              content:
+                "The UI is now showing an image upload control to the user. Do not call create_ad_creative or " +
+                "create_ad yet - wait until a later message contains a ```upload_confirmed block with the " +
+                "uploaded image's imageHash.",
+            });
+            continue;
+          }
 
           // Write tools (create/update anything on the Meta account) never run here.
           // They're intercepted into a pending action that only
@@ -240,6 +295,7 @@ export async function POST(req: NextRequest) {
               prepared.summary,
               prepared.spendAffecting,
               prepared.spendAffecting ? prepared.spendDetails : undefined,
+              prepared.imageHash,
             );
             pendingActionsThisTurn.push({
               id: pending.id,
@@ -247,6 +303,7 @@ export async function POST(req: NextRequest) {
               summary: pending.summary,
               spendAffecting: pending.spendAffecting,
               spendDetails: pending.spendDetails,
+              imageHash: pending.imageHash,
             });
             toolResults.push({
               type: "tool_result",
@@ -294,10 +351,13 @@ export async function POST(req: NextRequest) {
     if (pendingActionsThisTurn.length > 0) {
       finalText += `\n\n\`\`\`confirm_actions\n${JSON.stringify(pendingActionsThisTurn)}\n\`\`\``;
     }
+    if (requestUploadThisTurn) {
+      finalText += `\n\n\`\`\`request_upload\n{}\n\`\`\``;
+    }
 
     const updatedHistory: ChatTurn[] = [
       ...priorTurns,
-      { role: "user", content: message.trim() },
+      { role: turnRole, content: message.trim() },
       { role: "assistant", content: finalText },
     ];
 

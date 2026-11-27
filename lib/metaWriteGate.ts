@@ -41,8 +41,15 @@ export interface SpendDetails {
 }
 
 export type PrepareWriteActionResult =
-  | { ok: true; sanitizedInput: Input; summary: string; spendAffecting: false }
-  | { ok: true; sanitizedInput: Input; summary: string; spendAffecting: true; spendDetails: SpendDetails }
+  | { ok: true; sanitizedInput: Input; summary: string; spendAffecting: false; imageHash?: string }
+  | {
+      ok: true;
+      sanitizedInput: Input;
+      summary: string;
+      spendAffecting: true;
+      spendDetails: SpendDetails;
+      imageHash?: string;
+    }
   | { ok: false; reason: string };
 
 function formatMoney(amount: unknown, currency?: string): string | null {
@@ -141,6 +148,7 @@ export function prepareWriteAction(tool: string, input: Input, currency?: string
           `Create ad creative using ${media} — headline: "${input.headline ? String(input.headline) : "(none)"}", ` +
           `text: "${String(input.message)}", link: ${String(input.link)}${cta}`,
         spendAffecting: false,
+        imageHash: typeof input.image_hash === "string" ? input.image_hash : undefined,
       };
     }
 

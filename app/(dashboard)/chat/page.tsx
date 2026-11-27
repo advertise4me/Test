@@ -3,17 +3,22 @@
 import { Suspense, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Paperclip, Send } from "lucide-react";
-import { parseAssistantContent } from "@/lib/parseAssistantContent";
+import { parseAssistantContent, parseUploadConfirmedBlock } from "@/lib/parseAssistantContent";
 import { AUTO_SUMMARY_PROMPT } from "@/lib/autoSummary";
 import { dashboardIconStrokeWidth, dashboardType } from "@/lib/theme/dashboard";
 import StepsWidget from "@/components/StepsWidget";
 import AssistantMarkdown from "@/components/AssistantMarkdown";
 import LoadingIndicator from "@/components/LoadingIndicator";
 import ConfirmActionCard, { type ActionResolution } from "@/components/ConfirmActionCard";
+import CreativeUploadCard, { type UploadResolution } from "@/components/CreativeUploadCard";
 import NoAccountAssignedCard from "@/components/dashboard/NoAccountAssignedCard";
 
 interface ChatTurn {
-  role: "user" | "assistant";
+  // "system" turns are client-generated follow-ups (e.g. confirming a
+  // creative image upload) - rendered as a distinct inline marker rather
+  // than a user chat bubble. See the matching ChatTurn type in
+  // app/api/chat/route.ts.
+  role: "user" | "assistant" | "system";
   content: string;
 }
 
@@ -49,6 +54,13 @@ function ChatPageInner() {
   const [error, setError] = useState<string | null>(null);
   const [autoOpeningSent, setAutoOpeningSent] = useState(false);
   const [actionResolutions, setActionResolutions] = useState<Record<string, ActionResolution>>({});
+  // Keyed by message index - which turns' CreativeUploadCard (if any) has
+  // already been resolved, so a page re-render doesn't show it as pending
+  // again and so the input stays blocked until it's done.
+  const [uploadResolutions, setUploadResolutions] = useState<Record<number, UploadResolution>>({});
+  // image_hash -> a blob: URL for this browser session, so any ConfirmActionCard
+  // or ```upload_confirmed marker referencing that hash can show a thumbnail.
+  const [imageHashPreviews, setImageHashPreviews] = useState<Record<string, string>>({});
   const autoOpeningTriggeredRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -87,7 +99,7 @@ function ChatPageInner() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [history, sending, uploading]);
 
-  async function sendMessage(messageOverride?: string) {
+  async function sendMessage(messageOverride?: string, roleOverride: "user" | "system" = "user") {
     const message = (messageOverride ?? input).trim();
     if (!message || sending) return;
 
@@ -98,13 +110,13 @@ function ChatPageInner() {
     // shouldn't wipe out a prefilled message (e.g. from the AI Summary tab)
     // that's waiting for the user to send.
     if (messageOverride === undefined) setInput("");
-    setHistory((prev) => [...prev, { role: "user", content: message }]);
+    setHistory((prev) => [...prev, { role: roleOverride, content: message }]);
 
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message, history }),
+        body: JSON.stringify({ message, history, role: roleOverride }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -162,14 +174,31 @@ function ChatPageInner() {
     setActionResolutions((prev) => ({ ...prev, [id]: resolution }));
   }
 
+  // Called when CreativeUploadCard (shown for a request_creative_upload tool
+  // call - see the ```request_upload block parsed below) finishes an
+  // upload. Remembers a thumbnail for this image_hash for the rest of the
+  // session, then sends the ```upload_confirmed follow-up the model is
+  // waiting for (see the system prompt in app/api/chat/route.ts).
+  function handleUploadResolved(turnIndex: number, resolution: UploadResolution) {
+    setUploadResolutions((prev) => ({ ...prev, [turnIndex]: resolution }));
+    setImageHashPreviews((prev) => ({ ...prev, [resolution.imageHash]: resolution.previewUrl }));
+    const content =
+      `I uploaded an image for the ad creative.\n\n` +
+      "```upload_confirmed\n" +
+      JSON.stringify({ filename: resolution.filename, imageHash: resolution.imageHash }) +
+      "\n```";
+    sendMessage(content, "system");
+  }
+
   // While the latest assistant turn has a write action awaiting
   // confirmation, block further sending - the user can still read/scroll,
-  // but must resolve it (Confirm or Cancel) in the card first.
+  // but must resolve it (Confirm or Cancel) in the card first. Same idea for
+  // an unresolved image upload request.
   const lastTurn = history[history.length - 1];
-  const lastConfirmActions =
-    lastTurn?.role === "assistant" ? parseAssistantContent(lastTurn.content).confirmActions : undefined;
-  const hasUnresolvedAction = (lastConfirmActions ?? []).some((a) => !actionResolutions[a.id]);
-  const inputDisabled = sending || uploading || hasUnresolvedAction;
+  const lastParsed = lastTurn?.role === "assistant" ? parseAssistantContent(lastTurn.content) : undefined;
+  const hasUnresolvedAction = (lastParsed?.confirmActions ?? []).some((a) => !actionResolutions[a.id]);
+  const hasUnresolvedUpload = Boolean(lastParsed?.requestUpload) && !uploadResolutions[history.length - 1];
+  const inputDisabled = sending || uploading || hasUnresolvedAction || hasUnresolvedUpload;
 
   if (status === null) return null;
 
@@ -231,6 +260,29 @@ function ChatPageInner() {
             );
           }
 
+          if (turn.role === "system") {
+            // A client-generated follow-up (e.g. the upload_confirmed
+            // message CreativeUploadCard sends) - shown as a small centered
+            // marker, never a right-aligned user bubble, so it reads as a
+            // distinct event rather than something the user typed.
+            const confirmed = parseUploadConfirmedBlock(turn.content);
+            const previewUrl = confirmed ? imageHashPreviews[confirmed.imageHash] : undefined;
+            return (
+              <div key={i} className="flex justify-center">
+                <div
+                  className="flex items-center gap-2 rounded-[var(--db-radius-pill)] px-3 py-1.5 text-xs"
+                  style={{ background: "var(--db-surface-2)", color: "var(--db-text-secondary)" }}
+                >
+                  {previewUrl && (
+                    // eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset
+                    <img src={previewUrl} alt="" className="h-6 w-6 rounded object-cover" />
+                  )}
+                  <span>📎 Uploaded {confirmed?.filename ?? "image"}</span>
+                </div>
+              </div>
+            );
+          }
+
           const parsed = parseAssistantContent(turn.content);
           const isLastTurn = i === history.length - 1;
 
@@ -250,11 +302,19 @@ function ChatPageInner() {
                     action={action}
                     resolution={actionResolutions[action.id]}
                     onResolve={handleActionResolved}
+                    previewUrl={action.imageHash ? imageHashPreviews[action.imageHash] : undefined}
                   />
                 ))}
+                {parsed.requestUpload && (
+                  <CreativeUploadCard
+                    resolution={uploadResolutions[i]}
+                    onResolve={(resolution) => handleUploadResolved(i, resolution)}
+                  />
+                )}
                 {isLastTurn &&
                   !sending &&
                   !hasUnresolvedAction &&
+                  !hasUnresolvedUpload &&
                   parsed.suggestions &&
                   parsed.suggestions.length > 0 && (
                     <div className="flex flex-wrap gap-2 pt-1">
@@ -317,6 +377,11 @@ function ChatPageInner() {
         {hasUnresolvedAction && (
           <p className="mb-2 text-xs" style={{ color: "var(--db-warning-text)" }}>
             Confirm or cancel the pending action above to keep chatting.
+          </p>
+        )}
+        {hasUnresolvedUpload && (
+          <p className="mb-2 text-xs" style={{ color: "var(--db-warning-text)" }}>
+            Upload an image above to keep chatting.
           </p>
         )}
 

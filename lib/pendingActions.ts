@@ -25,6 +25,8 @@ export interface PendingAction {
   createdAt: number;
   spendAffecting: boolean;
   spendDetails?: SpendDetails;
+  /** The uploaded image's Meta image_hash, when this action carries one (currently only create_ad_creative) - surfaced so the UI can show a thumbnail alongside the confirmation. */
+  imageHash?: string;
 }
 
 const TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -46,6 +48,7 @@ export function createPendingAction(
   summary: string,
   spendAffecting: boolean,
   spendDetails?: SpendDetails,
+  imageHash?: string,
 ): PendingAction {
   sweepExpired();
   const action: PendingAction = {
@@ -57,6 +60,7 @@ export function createPendingAction(
     createdAt: Date.now(),
     spendAffecting,
     spendDetails,
+    imageHash,
   };
   store.set(action.id, action);
   return action;

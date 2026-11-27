@@ -15,6 +15,13 @@ export interface ConfirmAction {
   summary: string;
   spendAffecting: boolean;
   spendDetails?: ConfirmActionSpendDetails;
+  /** The uploaded image's Meta image_hash, when this proposed action includes one - lets the UI show a thumbnail. */
+  imageHash?: string;
+}
+
+export interface UploadConfirmed {
+  filename: string;
+  imageHash: string;
 }
 
 export interface ParsedAssistantContent {
@@ -22,9 +29,11 @@ export interface ParsedAssistantContent {
   suggestions?: string[];
   steps?: StepsSpec;
   confirmActions?: ConfirmAction[];
+  /** True when the assistant called request_creative_upload this turn - the UI should show the inline upload control. */
+  requestUpload?: boolean;
 }
 
-function extractFencedBlock(source: string, language: string): { raw: string; body: string } | null {
+export function extractFencedBlock(source: string, language: string): { raw: string; body: string } | null {
   const pattern = new RegExp("```" + language + "\\n([\\s\\S]*?)```", "i");
   const match = source.match(pattern);
   if (!match) return null;
@@ -54,11 +63,30 @@ function isConfirmAction(value: unknown): value is ConfirmAction {
   if (typeof v.id !== "string" || typeof v.tool !== "string" || typeof v.summary !== "string") return false;
   if (typeof v.spendAffecting !== "boolean") return false;
   if (v.spendDetails !== undefined && !isConfirmActionSpendDetails(v.spendDetails)) return false;
+  if (v.imageHash !== undefined && typeof v.imageHash !== "string") return false;
   return true;
 }
 
 function isConfirmActionArray(value: unknown): value is ConfirmAction[] {
   return Array.isArray(value) && value.length > 0 && value.every(isConfirmAction);
+}
+
+function isUploadConfirmed(value: unknown): value is UploadConfirmed {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return typeof v.filename === "string" && typeof v.imageHash === "string";
+}
+
+/** Parses the ```upload_confirmed fenced JSON block a "system"-role chat turn carries (see app/(dashboard)/chat/page.tsx), e.g. for showing a thumbnail next to it. Returns undefined if absent or malformed. */
+export function parseUploadConfirmedBlock(content: string): UploadConfirmed | undefined {
+  const block = extractFencedBlock(content, "upload_confirmed");
+  if (!block) return undefined;
+  try {
+    const parsed = JSON.parse(block.body);
+    return isUploadConfirmed(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -112,5 +140,12 @@ export function parseAssistantContent(raw: string): ParsedAssistantContent {
     }
   }
 
-  return { text: text.trim(), suggestions, steps, confirmActions };
+  let requestUpload: boolean | undefined;
+  const requestUploadBlock = extractFencedBlock(text, "request_upload");
+  if (requestUploadBlock) {
+    text = text.replace(requestUploadBlock.raw, "");
+    requestUpload = true;
+  }
+
+  return { text: text.trim(), suggestions, steps, confirmActions, requestUpload };
 }
