@@ -52,6 +52,12 @@ function buildSuccessDetail(tool: string, input: Record<string, unknown>, result
       return `Updated ad set ${String(input.ad_set_id)}.`;
     case "update_ad_status":
       return `Updated ad ${String(input.ad_id)}.`;
+    case "migrate_campaign_budget_to_ad_sets":
+      return `Moved campaign ${String(input.campaign_id)}'s budget down to its ad set(s).`;
+    case "delete_or_archive_object":
+      return input.meta_status === "DELETED"
+        ? `Permanently deleted "${String(input.object_name)}".`
+        : `Archived "${String(input.object_name)}".`;
     default:
       return "Done.";
   }

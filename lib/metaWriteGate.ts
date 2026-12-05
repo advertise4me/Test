@@ -1,6 +1,18 @@
 import "server-only";
 import { computeFixedDurationSchedule } from "@/lib/campaignScheduling";
 import { deriveLaunchCardFields, type LaunchCampaignPayload, type LaunchCardFields } from "@/lib/launchCardFields";
+import {
+  buildBudgetMigrationPlan,
+  deriveBudgetMigrationCardFields,
+  planToApiAllocations,
+  type BudgetMigrationCardFields,
+} from "@/lib/budgetMigration";
+import {
+  decideDeleteOrArchive,
+  deriveDeleteCardFields,
+  type DeletableObjectType,
+  type DeleteCardFields,
+} from "@/lib/deleteCardFields";
 
 // Everything about *which* Meta tools can spend real money and *how* a
 // proposed call is summarized / locked down before it ever reaches the
@@ -9,7 +21,7 @@ import { deriveLaunchCardFields, type LaunchCampaignPayload, type LaunchCardFiel
 // (to re-apply the same invariants, hardcoded, right before the API call -
 // see enforceExecutionInvariants).
 
-/** The 8 tools in mcp-server/index.ts that create or edit something on Meta. Everything else (get_ad_account, list_campaigns, list_ad_sets, list_ads, get_insights) is read-only and executes immediately, unchanged. */
+/** The 10 tools in mcp-server/index.ts that create, edit, or remove something on Meta. Everything else (get_ad_account, list_campaigns, list_ad_sets, list_ads, get_insights) is read-only and executes immediately, unchanged. */
 export const WRITE_TOOL_NAMES = new Set([
   "create_campaign",
   "create_ad_set",
@@ -19,6 +31,8 @@ export const WRITE_TOOL_NAMES = new Set([
   "update_campaign",
   "update_ad_set",
   "update_ad_status",
+  "migrate_campaign_budget_to_ad_sets",
+  "delete_or_archive_object",
 ]);
 
 export function isWriteTool(name: string): boolean {
@@ -44,7 +58,17 @@ export interface SpendDetails {
 }
 
 export type PrepareWriteActionResult =
-  | { ok: true; sanitizedInput: Input; summary: string; spendAffecting: false; imageHash?: string }
+  | {
+      ok: true;
+      sanitizedInput: Input;
+      summary: string;
+      spendAffecting: false;
+      imageHash?: string;
+      /** Only set for migrate_campaign_budget_to_ad_sets. See components/ConfirmActionCard.tsx. */
+      migrationBundle?: BudgetMigrationCardFields;
+      /** Only set for delete_or_archive_object. See components/ConfirmActionCard.tsx. */
+      deleteBundle?: DeleteCardFields;
+    }
   | {
       ok: true;
       sanitizedInput: Input;
@@ -235,10 +259,163 @@ function prepareLaunchCampaign(input: Input): PrepareWriteActionResult {
   };
 }
 
+/**
+ * migrate_campaign_budget_to_ad_sets's preparation: builds the per-ad-set
+ * split (lib/budgetMigration.ts's buildBudgetMigrationPlan) from the
+ * campaign's real current budget and ad set list the model looked up, and
+ * derives both the plain-language summary and the card fields from that one
+ * plan - never two independently-worded descriptions of the same move. This
+ * is a one-single-confirmed-action change (point 1 of the Dec 2026
+ * follow-up): the user is never shown a technical choice between budget
+ * types, just the one outcome.
+ */
+function prepareMigrateCampaignBudget(input: Input): PrepareWriteActionResult {
+  const campaignId = input.campaign_id;
+  const campaignName = input.campaign_name;
+  const budgetType = input.current_budget_type;
+  const budgetAmount = input.current_budget_amount;
+  const adSets = input.ad_sets;
+
+  if (
+    typeof campaignId !== "string" ||
+    !campaignId.trim() ||
+    typeof campaignName !== "string" ||
+    !campaignName.trim() ||
+    (budgetType !== "daily" && budgetType !== "lifetime") ||
+    typeof budgetAmount !== "number" ||
+    !Number.isFinite(budgetAmount) ||
+    budgetAmount <= 0 ||
+    !Array.isArray(adSets) ||
+    adSets.length === 0 ||
+    !adSets.every(
+      (adSet) =>
+        adSet &&
+        typeof adSet === "object" &&
+        typeof (adSet as Record<string, unknown>).ad_set_id === "string" &&
+        typeof (adSet as Record<string, unknown>).ad_set_name === "string",
+    )
+  ) {
+    return {
+      ok: false,
+      reason:
+        "migrate_campaign_budget_to_ad_sets is missing required fields - look up the campaign's current budget " +
+        "with list_campaigns and every ad set under it with list_ad_sets first, and pass all of campaign_id, " +
+        "campaign_name, current_budget_type, current_budget_amount, and ad_sets.",
+    };
+  }
+
+  const typedAdSets = adSets as Array<{ ad_set_id: string; ad_set_name: string }>;
+
+  let plan;
+  try {
+    plan = buildBudgetMigrationPlan(
+      {
+        name: campaignName,
+        dailyBudget: budgetType === "daily" ? budgetAmount : undefined,
+        lifetimeBudget: budgetType === "lifetime" ? budgetAmount : undefined,
+      },
+      typedAdSets.map((adSet) => ({ id: adSet.ad_set_id, name: adSet.ad_set_name })),
+    );
+  } catch (error) {
+    return { ok: false, reason: (error as Error).message };
+  }
+
+  const cardFields = deriveBudgetMigrationCardFields(plan, undefined);
+  const summary =
+    `Move "${cardFields.campaignName}"'s budget (${cardFields.totalBudgetLabel}) from the campaign down to its ` +
+    `ad set(s): ${cardFields.allocationLabels.join("; ")}. The total amount doesn't change, and nothing ` +
+    "currently running is paused or restarted - only where the budget number lives changes.";
+
+  return {
+    ok: true,
+    sanitizedInput: {
+      campaign_id: campaignId,
+      campaign_name: campaignName,
+      current_budget_type: budgetType,
+      current_budget_amount: budgetAmount,
+      ad_sets: typedAdSets,
+      allocations: planToApiAllocations(plan).map((allocation) => ({
+        ad_set_id: allocation.adSetId,
+        daily_budget: allocation.dailyBudget,
+        lifetime_budget: allocation.lifetimeBudget,
+      })),
+    },
+    summary,
+    spendAffecting: false,
+    migrationBundle: cardFields,
+  };
+}
+
+const DELETABLE_OBJECT_TYPES = new Set<DeletableObjectType>(["campaign", "ad_set", "ad"]);
+
+/**
+ * delete_or_archive_object's preparation: the delete-vs-archive decision
+ * (lib/deleteCardFields.ts) is made here, once, from the spend figure the
+ * model looked up - never left to the model to pick, and never shown to the
+ * user as a choice. The same decision is re-derived at execution time
+ * (enforceExecutionInvariants below) rather than trusting the stored
+ * meta_status blindly.
+ */
+function prepareDeleteOrArchive(input: Input): PrepareWriteActionResult {
+  const objectType = input.object_type;
+  const objectId = input.object_id;
+  const objectName = input.object_name;
+  const lifetimeSpend = input.lifetime_spend;
+
+  if (
+    typeof objectType !== "string" ||
+    !DELETABLE_OBJECT_TYPES.has(objectType as DeletableObjectType) ||
+    typeof objectId !== "string" ||
+    !objectId.trim() ||
+    typeof objectName !== "string" ||
+    !objectName.trim() ||
+    (lifetimeSpend !== undefined && typeof lifetimeSpend !== "number")
+  ) {
+    return {
+      ok: false,
+      reason:
+        "delete_or_archive_object is missing required fields, or lifetime_spend isn't a number - pass " +
+        "object_type, object_id, and object_name (looked up first, never invented); call get_insights for " +
+        "lifetime_spend first and omit it only if insights genuinely can't be read.",
+    };
+  }
+
+  const decision = decideDeleteOrArchive({
+    objectType: objectType as DeletableObjectType,
+    objectName,
+    lifetimeSpend: typeof lifetimeSpend === "number" ? lifetimeSpend : undefined,
+  });
+  const cardFields = deriveDeleteCardFields(decision, undefined);
+
+  const summary =
+    `${decision.action === "delete" ? "Permanently delete" : "Archive"} ${cardFields.objectLabel.toLowerCase()} ` +
+    `"${objectName}". ${cardFields.spendLabel} ${cardFields.warningLabel}`;
+
+  return {
+    ok: true,
+    sanitizedInput: {
+      object_type: objectType,
+      object_id: objectId,
+      object_name: objectName,
+      lifetime_spend: lifetimeSpend,
+      meta_status: decision.metaStatus,
+    },
+    summary,
+    spendAffecting: false,
+    deleteBundle: cardFields,
+  };
+}
+
 export function prepareWriteAction(tool: string, input: Input, currency?: string): PrepareWriteActionResult {
   switch (tool) {
     case "launch_campaign":
       return prepareLaunchCampaign(input);
+
+    case "migrate_campaign_budget_to_ad_sets":
+      return prepareMigrateCampaignBudget(input);
+
+    case "delete_or_archive_object":
+      return prepareDeleteOrArchive(input);
 
     case "create_campaign": {
       const budget = budgetPhrase(input, currency) ?? "no budget set here (ad sets will set their own)";
@@ -397,6 +574,10 @@ export function prepareWriteAction(tool: string, input: Input, currency?: string
  *    unconditionally PAUSED in the tool handler itself. Any stray status-ish
  *    key is stripped here too, defensively, in case a future schema change
  *    adds one without updating this function.
+ *  - delete_or_archive_object's meta_status is recomputed from scratch here
+ *    from object_type/object_name/lifetime_spend, rather than trusting
+ *    whatever was stored - the user never gets to pick delete vs. archive,
+ *    so this must never be influenced by anything but the real spend figure.
  * Throws for the one case (update_ad_status + ACTIVE) that has no safe
  * partial action to fall back to - prepareWriteAction above already
  * refuses to create a pending action for that case, so this is defense in
@@ -421,6 +602,23 @@ export function enforceExecutionInvariants(tool: string, input: Input): Input {
 
   if (tool === "update_ad_status" && result.status === "ACTIVE") {
     throw new Error("Refusing to resume (status ACTIVE) through the confirmation flow.");
+  }
+
+  if (tool === "delete_or_archive_object") {
+    const objectType = result.object_type;
+    const objectName = result.object_name;
+    const lifetimeSpend = result.lifetime_spend;
+    if (
+      typeof objectType === "string" &&
+      DELETABLE_OBJECT_TYPES.has(objectType as DeletableObjectType) &&
+      typeof objectName === "string"
+    ) {
+      result.meta_status = decideDeleteOrArchive({
+        objectType: objectType as DeletableObjectType,
+        objectName,
+        lifetimeSpend: typeof lifetimeSpend === "number" ? lifetimeSpend : undefined,
+      }).metaStatus;
+    }
   }
 
   return result;

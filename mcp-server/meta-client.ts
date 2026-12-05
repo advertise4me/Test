@@ -586,6 +586,59 @@ export async function createAd(config: MetaClientConfig, input: CreateAdInput) {
   });
 }
 
+// --- Moving an existing campaign's budget down to its ad sets ---------------
+// Meta's own "Advantage campaign budget" guide documents adset_budgets as
+// the supported way to turn OFF a campaign-level budget on an EXISTING
+// campaign and set individual ad-set budgets in the same call - this is not
+// a create-time-only decision. (Daily vs. lifetime can't be mixed within one
+// call - every allocation must use the same budget type as the others.)
+
+export interface AdSetBudgetAllocation {
+  adSetId: string;
+  /** In the ad account's currency minor unit, e.g. cents for USD. Exactly one of dailyBudget/lifetimeBudget per allocation. */
+  dailyBudget?: number;
+  lifetimeBudget?: number;
+}
+
+/**
+ * Disables an existing campaign's campaign-level budget and gives each
+ * listed ad set its own budget instead, in one call - Meta's adset_budgets
+ * parameter on a campaign update. Never creates or deletes anything.
+ */
+export async function migrateCampaignBudgetToAdSets(
+  config: MetaClientConfig,
+  campaignId: string,
+  allocations: AdSetBudgetAllocation[],
+) {
+  const adsetBudgets = allocations.map((allocation) => {
+    const entry: Record<string, string> = { adset_id: allocation.adSetId };
+    if (allocation.dailyBudget !== undefined) entry.daily_budget = String(allocation.dailyBudget);
+    if (allocation.lifetimeBudget !== undefined) entry.lifetime_budget = String(allocation.lifetimeBudget);
+    return entry;
+  });
+  return graphPost<{ success: boolean }>(`/${campaignId}`, config.accessToken, {
+    adset_budgets: JSON.stringify(adsetBudgets),
+  });
+}
+
+// --- Deleting or archiving a campaign, ad set, or ad -------------------------
+// Both are a plain status change on the Graph API (POST /{id} with
+// status=DELETED or status=ARCHIVED) - there is no separate "delete"
+// endpoint. DELETED is permanent (an object can never move back to ARCHIVED
+// or any other status once deleted); ARCHIVED can be restored. Deleting a
+// campaign cascades the same status to every ad set/ad under it on Meta's
+// side.
+
+export type DeleteOrArchiveStatus = "DELETED" | "ARCHIVED";
+
+export async function setObjectStatus(
+  config: MetaClientConfig,
+  objectId: string,
+  status: DeleteOrArchiveStatus,
+) {
+  return graphPost<{ success: boolean }>(`/${objectId}`, config.accessToken, { status });
+}
+
 // --- launch_campaign: build a whole new campaign (campaign + ad set + ad) in one call ----
 
 export type LaunchStep = "campaign" | "ad_set" | "creative" | "ad";

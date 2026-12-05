@@ -2,6 +2,8 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import type { SpendDetails } from "@/lib/metaWriteGate";
 import type { LaunchCardFields } from "@/lib/launchCardFields";
+import type { BudgetMigrationCardFields } from "@/lib/budgetMigration";
+import type { DeleteCardFields } from "@/lib/deleteCardFields";
 
 // Server-side store for Meta write-tool calls that are awaiting explicit UI
 // confirmation (see app/api/chat/route.ts, which creates these instead of
@@ -30,6 +32,10 @@ export interface PendingAction {
   imageHash?: string;
   /** Only set for launch_campaign - the 3-object bundle card's display fields. See components/ConfirmActionCard.tsx. */
   launchBundle?: LaunchCardFields;
+  /** Only set for migrate_campaign_budget_to_ad_sets. See components/ConfirmActionCard.tsx. */
+  migrationBundle?: BudgetMigrationCardFields;
+  /** Only set for delete_or_archive_object. See components/ConfirmActionCard.tsx. */
+  deleteBundle?: DeleteCardFields;
 }
 
 const TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -53,6 +59,8 @@ export function createPendingAction(
   spendDetails?: SpendDetails,
   imageHash?: string,
   launchBundle?: LaunchCardFields,
+  migrationBundle?: BudgetMigrationCardFields,
+  deleteBundle?: DeleteCardFields,
 ): PendingAction {
   sweepExpired();
   const action: PendingAction = {
@@ -66,6 +74,8 @@ export function createPendingAction(
     spendDetails,
     imageHash,
     launchBundle,
+    migrationBundle,
+    deleteBundle,
   };
   store.set(action.id, action);
   return action;

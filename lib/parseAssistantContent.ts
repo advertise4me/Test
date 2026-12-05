@@ -20,6 +20,23 @@ export interface ConfirmActionLaunchBundle {
   creativeSummary: string;
 }
 
+/** The migrate_campaign_budget_to_ad_sets bundle card's display fields - see lib/budgetMigration.ts. */
+export interface ConfirmActionMigrationBundle {
+  campaignName: string;
+  totalBudgetLabel: string;
+  allocationLabels: string[];
+}
+
+/** The delete_or_archive_object card's display fields - see lib/deleteCardFields.ts. */
+export interface ConfirmActionDeleteBundle {
+  objectLabel: string;
+  objectName: string;
+  spendLabel: string;
+  actionLabel: string;
+  warningLabel: string;
+  action: "delete" | "archive";
+}
+
 export interface ConfirmAction {
   id: string;
   tool: string;
@@ -30,6 +47,10 @@ export interface ConfirmAction {
   imageHash?: string;
   /** Only set for launch_campaign - shows the richer 3-object bundle card instead of the simpler spend-approval card. */
   launchBundle?: ConfirmActionLaunchBundle;
+  /** Only set for migrate_campaign_budget_to_ad_sets - shows the budget-migration bundle card. */
+  migrationBundle?: ConfirmActionMigrationBundle;
+  /** Only set for delete_or_archive_object - shows the delete/archive confirmation card. */
+  deleteBundle?: ConfirmActionDeleteBundle;
 }
 
 export interface UploadConfirmed {
@@ -84,6 +105,29 @@ function isConfirmActionLaunchBundle(value: unknown): value is ConfirmActionLaun
   );
 }
 
+function isConfirmActionMigrationBundle(value: unknown): value is ConfirmActionMigrationBundle {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.campaignName === "string" &&
+    typeof v.totalBudgetLabel === "string" &&
+    isStringArray(v.allocationLabels)
+  );
+}
+
+function isConfirmActionDeleteBundle(value: unknown): value is ConfirmActionDeleteBundle {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.objectLabel === "string" &&
+    typeof v.objectName === "string" &&
+    typeof v.spendLabel === "string" &&
+    typeof v.actionLabel === "string" &&
+    typeof v.warningLabel === "string" &&
+    (v.action === "delete" || v.action === "archive")
+  );
+}
+
 function isConfirmAction(value: unknown): value is ConfirmAction {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
@@ -92,6 +136,8 @@ function isConfirmAction(value: unknown): value is ConfirmAction {
   if (v.spendDetails !== undefined && !isConfirmActionSpendDetails(v.spendDetails)) return false;
   if (v.imageHash !== undefined && typeof v.imageHash !== "string") return false;
   if (v.launchBundle !== undefined && !isConfirmActionLaunchBundle(v.launchBundle)) return false;
+  if (v.migrationBundle !== undefined && !isConfirmActionMigrationBundle(v.migrationBundle)) return false;
+  if (v.deleteBundle !== undefined && !isConfirmActionDeleteBundle(v.deleteBundle)) return false;
   return true;
 }
 

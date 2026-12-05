@@ -248,6 +248,146 @@ export default function ConfirmActionCard({
     );
   }
 
+  // migrate_campaign_budget_to_ad_sets moves one campaign's budget onto its
+  // ad set(s) - never a choice between budget types shown to the user, just
+  // the one outcome, derived from the exact plan that will be sent to Meta
+  // (lib/budgetMigration.ts).
+  if (action.migrationBundle) {
+    const { campaignName, totalBudgetLabel, allocationLabels } = action.migrationBundle;
+    return (
+      <div
+        className="mt-2 rounded-[var(--db-radius-card)] p-[var(--db-card-padding)]"
+        style={{ background: "var(--db-surface)", border: "var(--db-border-width) solid var(--db-border)" }}
+      >
+        <div className="mb-3 flex items-center gap-2">
+          <AlertTriangle size={18} strokeWidth={dashboardIconStrokeWidth} color="var(--db-warning-text)" />
+          <p className="text-[15px] font-semibold" style={{ color: "var(--db-text-primary)" }}>
+            Review before you move this budget
+          </p>
+        </div>
+
+        <dl className="mb-3 space-y-1.5 text-[14px]">
+          <div className="flex justify-between gap-3">
+            <dt style={{ color: "var(--db-text-secondary)" }}>Campaign</dt>
+            <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+              {campaignName}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt style={{ color: "var(--db-text-secondary)" }}>Total budget (unchanged)</dt>
+            <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+              {totalBudgetLabel}
+            </dd>
+          </div>
+          {allocationLabels.map((label) => (
+            <div key={label} className="flex justify-between gap-3">
+              <dt style={{ color: "var(--db-text-secondary)" }}>New ad set budget</dt>
+              <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+                {label}
+              </dd>
+            </div>
+          ))}
+        </dl>
+
+        <p className="mb-3 text-[13px]" style={{ color: "var(--db-text-secondary)" }}>
+          Nothing currently running will be paused, and the total amount doesn&apos;t change - only where it lives.
+        </p>
+
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => send("confirm")}
+            disabled={working !== null}
+            className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+            style={{ background: "var(--db-accent)" }}
+          >
+            {working === "confirm" ? "Moving…" : "Move the budget"}
+          </button>
+          <button
+            type="button"
+            onClick={() => send("cancel")}
+            disabled={working !== null}
+            className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-medium disabled:opacity-50"
+            style={{
+              background: "var(--db-surface-2)",
+              color: "var(--db-text-primary)",
+              border: "var(--db-border-width) solid var(--db-border)",
+            }}
+          >
+            {working === "cancel" ? "Cancelling…" : "Cancel"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // delete_or_archive_object - names the object, states its real spend, and
+  // warns plainly about what happens. Whether it's actually a delete or an
+  // archive was already decided (lib/deleteCardFields.ts) before this card
+  // was ever built - there is no choice to offer here, just one action.
+  if (action.deleteBundle) {
+    const { objectLabel, objectName, spendLabel, actionLabel, warningLabel, action: deleteAction } = action.deleteBundle;
+    return (
+      <div
+        className="mt-2 rounded-[var(--db-radius-card)] p-[var(--db-card-padding)]"
+        style={{ background: "var(--db-surface)", border: "var(--db-border-width) solid var(--db-danger-bg)" }}
+      >
+        <div className="mb-3 flex items-center gap-2">
+          <AlertTriangle size={18} strokeWidth={dashboardIconStrokeWidth} color="var(--db-danger-text)" />
+          <p className="text-[15px] font-semibold" style={{ color: "var(--db-text-primary)" }}>
+            {deleteAction === "delete" ? "Permanently delete this?" : "Archive this?"}
+          </p>
+        </div>
+
+        <dl className="mb-3 space-y-1.5 text-[14px]">
+          <div className="flex justify-between gap-3">
+            <dt style={{ color: "var(--db-text-secondary)" }}>{objectLabel}</dt>
+            <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+              {objectName}
+            </dd>
+          </div>
+        </dl>
+
+        <p className="mb-2 text-[13px]" style={{ color: "var(--db-text-secondary)" }}>
+          {spendLabel}
+        </p>
+
+        <div
+          className="mb-3 flex items-start gap-2 rounded-[var(--db-radius-pill)] p-3 text-[13px] font-semibold"
+          style={{ background: "var(--db-danger-bg)", color: "var(--db-danger-text)" }}
+        >
+          <AlertTriangle size={16} strokeWidth={dashboardIconStrokeWidth} className="mt-0.5 shrink-0" />
+          <span>{warningLabel}</span>
+        </div>
+
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => send("confirm")}
+            disabled={working !== null}
+            className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+            style={{ background: deleteAction === "delete" ? "var(--db-danger-text)" : "var(--db-accent)" }}
+          >
+            {working === "confirm" ? "Working…" : actionLabel.charAt(0).toUpperCase() + actionLabel.slice(1)}
+          </button>
+          <button
+            type="button"
+            onClick={() => send("cancel")}
+            disabled={working !== null}
+            className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-medium disabled:opacity-50"
+            style={{
+              background: "var(--db-surface-2)",
+              color: "var(--db-text-primary)",
+              border: "var(--db-border-width) solid var(--db-border)",
+            }}
+          >
+            {working === "cancel" ? "Cancelling…" : "Cancel"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   // Spend-affecting actions (create/edit/launch/budget change on a campaign
   // or ad set - see lib/metaWriteGate.ts's spendAffecting flag) get the
   // formal spend-approval sheet: the exact required fields and copy, plus

@@ -21,12 +21,15 @@ import {
   listAdSets,
   listAds,
   listCampaigns,
+  migrateCampaignBudgetToAdSets,
   normalizeAdAccountId,
+  setObjectStatus,
   updateAdSet,
   updateAdStatus,
   updateCampaign,
   type ActiveOrPausedStatus,
   type CampaignObjective,
+  type DeleteOrArchiveStatus,
   type InsightsLevel,
   type OptimizationGoal,
   type SpecialAdCategory,
@@ -722,6 +725,113 @@ server.registerTool(
         existingCreativeId: args.existing_creative_id,
       });
       return toolResult(result);
+    } catch (error) {
+      return toolError(error);
+    }
+  },
+);
+
+server.registerTool(
+  "migrate_campaign_budget_to_ad_sets",
+  {
+    title: "Move an existing campaign's budget down to its ad sets",
+    description:
+      "Turns off an existing campaign's campaign-level budget and gives each of its ad sets its own budget " +
+      "instead - never creates or deletes anything, and the total amount doesn't change, only where it lives. " +
+      "Use this for an older campaign that was built with a budget at the campaign level (the pre-fix behavior, " +
+      "or Meta's own 'Advantage campaign budget' default) and needs it moved to the ad-set level to match how " +
+      "campaigns are built now. First call list_campaigns to get the campaign's real current budget " +
+      "(current_budget_type/current_budget_amount) and list_ad_sets to get every ad set under it (ad_sets) - " +
+      "never guess either. The actual per-ad-set split is computed automatically from those two things; never " +
+      "set allocations yourself.",
+    inputSchema: {
+      campaign_id: z.string().min(1).describe("The campaign whose budget is moving to its ad sets."),
+      campaign_name: z.string().min(1).describe("The campaign's real name, from list_campaigns."),
+      current_budget_type: z
+        .enum(["daily", "lifetime"])
+        .describe("Whether the campaign's current budget (from list_campaigns) is a daily_budget or a lifetime_budget."),
+      current_budget_amount: z
+        .number()
+        .int()
+        .positive()
+        .describe("The campaign's current daily_budget or lifetime_budget from list_campaigns, in the ad account's currency minor unit."),
+      ad_sets: z
+        .array(z.object({ ad_set_id: z.string().min(1), ad_set_name: z.string().min(1) }))
+        .min(1)
+        .describe("Every ad set under this campaign, from list_ad_sets - the budget is split across all of them."),
+      // Computed automatically from the fields above by lib/budgetMigration.ts - the model should never set this.
+      allocations: z
+        .array(
+          z.object({
+            ad_set_id: z.string().min(1),
+            daily_budget: z.number().int().positive().optional(),
+            lifetime_budget: z.number().int().positive().optional(),
+          }),
+        )
+        .optional()
+        .describe("Computed automatically - do not set this."),
+    },
+  },
+  async (args) => {
+    if (!args.allocations || args.allocations.length === 0) {
+      return toolError("allocations was not computed - this should never happen; do not set it yourself and retry.");
+    }
+    try {
+      return toolResult(
+        await migrateCampaignBudgetToAdSets(
+          config,
+          args.campaign_id,
+          args.allocations.map((allocation) => ({
+            adSetId: allocation.ad_set_id,
+            dailyBudget: allocation.daily_budget,
+            lifetimeBudget: allocation.lifetime_budget,
+          })),
+        ),
+      );
+    } catch (error) {
+      return toolError(error);
+    }
+  },
+);
+
+const DELETABLE_OBJECT_TYPES = ["campaign", "ad_set", "ad"] as const;
+const DELETE_OR_ARCHIVE_STATUSES: [DeleteOrArchiveStatus, ...DeleteOrArchiveStatus[]] = ["DELETED", "ARCHIVED"];
+
+server.registerTool(
+  "delete_or_archive_object",
+  {
+    title: "Permanently delete or archive a campaign, ad set, or ad",
+    description:
+      "Removes a campaign, ad set, or ad - either by permanently deleting it (cannot be undone) or by " +
+      "archiving it (reversible, keeps its reporting history). Which one happens is decided automatically from " +
+      "whether it has spent any money - never ask the user to choose between deleting and archiving, and never " +
+      "set meta_status yourself. First call get_insights for this object's lifetime spend (date_preset " +
+      "'maximum') so the decision and the confirmation card can state the real figure; if insights can't be " +
+      "read, omit lifetime_spend and it will be archived rather than deleted, to be safe. Deleting a campaign " +
+      "cascades the same removal to every ad set and ad under it.",
+    inputSchema: {
+      object_type: z.enum(DELETABLE_OBJECT_TYPES).describe("What kind of object this is."),
+      object_id: z.string().min(1).describe("The campaign, ad set, or ad id to remove."),
+      object_name: z.string().min(1).describe("Its real name, from a prior list_campaigns/list_ad_sets/list_ads call - never invented."),
+      lifetime_spend: z
+        .number()
+        .int()
+        .nonnegative()
+        .optional()
+        .describe("Lifetime spend in the ad account's currency minor unit, from get_insights. Omit only if insights couldn't be read."),
+      // Computed automatically from lifetime_spend by lib/deleteCardFields.ts - the model should never set this.
+      meta_status: z
+        .enum(DELETE_OR_ARCHIVE_STATUSES)
+        .optional()
+        .describe("Computed automatically - do not set this."),
+    },
+  },
+  async ({ object_id, meta_status }) => {
+    if (!meta_status) {
+      return toolError("meta_status was not computed - this should never happen; do not set it yourself and retry.");
+    }
+    try {
+      return toolResult(await setObjectStatus(config, object_id, meta_status));
     } catch (error) {
       return toolError(error);
     }
