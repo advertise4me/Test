@@ -585,3 +585,135 @@ export async function createAd(config: MetaClientConfig, input: CreateAdInput) {
     status: input.status ?? "PAUSED",
   });
 }
+
+// --- launch_campaign: build a whole new campaign (campaign + ad set + ad) in one call ----
+
+export type LaunchStep = "campaign" | "ad_set" | "creative" | "ad";
+
+export interface LaunchCampaignBundleInput {
+  campaign: { name: string; objective: CampaignObjective; specialAdCategories?: SpecialAdCategory[] };
+  adSet: {
+    name: string;
+    optimizationGoal: OptimizationGoal;
+    billingEvent?: "IMPRESSIONS" | "LINK_CLICKS";
+    targeting: SimpleTargeting;
+    dailyBudget?: number;
+    lifetimeBudget?: number;
+    /** ISO 8601. Required by Meta alongside lifetimeBudget. Always pre-computed - never derived here. */
+    endTime?: string;
+  };
+  ad: {
+    name: string;
+    link: string;
+    message: string;
+    headline?: string;
+    callToAction?: string;
+    imageHash: string;
+  };
+  /** The connected Facebook Page to post the ad creative as. */
+  pageId?: string;
+  /** Retry support (point 3 of the Dec 2026 bug fix): skip levels that already succeeded on a prior attempt. */
+  existingCampaignId?: string;
+  existingAdSetId?: string;
+  existingCreativeId?: string;
+}
+
+export interface LaunchCampaignBundleResult {
+  campaignId?: string;
+  adSetId?: string;
+  creativeId?: string;
+  adId?: string;
+  /** Set only when something failed - the step that failed. Absent means full success. */
+  failedStep?: LaunchStep;
+  /** Plain-enough message (Meta's own Graph API error text) - the caller is responsible for user-facing phrasing. */
+  error?: string;
+}
+
+/**
+ * Performs the 3 Meta API calls a full campaign needs (campaign -> ad set,
+ * using the returned campaign id -> ad, using the returned ad set id +
+ * creative) in sequence, PAUSED throughout. Never throws for an ordinary API
+ * failure partway through - returns which step failed and why instead, so
+ * the caller (app/api/meta/confirm-action/route.ts) can report exactly what
+ * succeeded and what didn't, and build a retry that only redoes the missing
+ * step(s) using existingCampaignId / existingAdSetId / existingCreativeId
+ * rather than silently abandoning a half-built campaign.
+ */
+export async function launchCampaignBundle(
+  config: MetaClientConfig,
+  input: LaunchCampaignBundleInput,
+): Promise<LaunchCampaignBundleResult> {
+  const errorMessage = (error: unknown) => (error instanceof MetaApiError ? error.message : String(error));
+
+  let campaignId = input.existingCampaignId;
+  if (!campaignId) {
+    try {
+      const result = await createCampaign(config, {
+        name: input.campaign.name,
+        objective: input.campaign.objective,
+        status: "PAUSED",
+        specialAdCategories: input.campaign.specialAdCategories,
+      });
+      campaignId = result.id;
+    } catch (error) {
+      return { failedStep: "campaign", error: errorMessage(error) };
+    }
+  }
+
+  let adSetId = input.existingAdSetId;
+  if (!adSetId) {
+    try {
+      const result = await createAdSet(config, {
+        campaignId,
+        name: input.adSet.name,
+        optimizationGoal: input.adSet.optimizationGoal,
+        billingEvent: input.adSet.billingEvent,
+        targeting: input.adSet.targeting,
+        status: "PAUSED",
+        dailyBudget: input.adSet.dailyBudget,
+        lifetimeBudget: input.adSet.lifetimeBudget,
+        endTime: input.adSet.endTime,
+      });
+      adSetId = result.id;
+    } catch (error) {
+      return { campaignId, failedStep: "ad_set", error: errorMessage(error) };
+    }
+  }
+
+  let creativeId = input.existingCreativeId;
+  if (!creativeId) {
+    if (!input.pageId) {
+      return {
+        campaignId,
+        adSetId,
+        failedStep: "creative",
+        error: "No Facebook Page is linked to this account yet, so an ad creative can't be posted.",
+      };
+    }
+    try {
+      const result = await createAdCreative(config, {
+        pageId: input.pageId,
+        link: input.ad.link,
+        message: input.ad.message,
+        headline: input.ad.headline,
+        callToAction: input.ad.callToAction,
+        imageHash: input.ad.imageHash,
+      });
+      creativeId = result.id;
+    } catch (error) {
+      return { campaignId, adSetId, failedStep: "creative", error: errorMessage(error) };
+    }
+  }
+
+  try {
+    const result = await createAd(config, {
+      adSetId,
+      name: input.ad.name,
+      creativeId,
+      status: "PAUSED",
+    });
+    return { campaignId, adSetId, creativeId, adId: result.id };
+  } catch (error) {
+    return { campaignId, adSetId, creativeId, failedStep: "ad", error: errorMessage(error) };
+  }
+}

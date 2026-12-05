@@ -1,6 +1,7 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import type { SpendDetails } from "@/lib/metaWriteGate";
+import type { LaunchCardFields } from "@/lib/launchCardFields";
 
 // Server-side store for Meta write-tool calls that are awaiting explicit UI
 // confirmation (see app/api/chat/route.ts, which creates these instead of
@@ -25,8 +26,10 @@ export interface PendingAction {
   createdAt: number;
   spendAffecting: boolean;
   spendDetails?: SpendDetails;
-  /** The uploaded image's Meta image_hash, when this action carries one (currently only create_ad_creative) - surfaced so the UI can show a thumbnail alongside the confirmation. */
+  /** The uploaded image's Meta image_hash, when this action carries one (create_ad_creative or launch_campaign) - surfaced so the UI can show a thumbnail alongside the confirmation. */
   imageHash?: string;
+  /** Only set for launch_campaign - the 3-object bundle card's display fields. See components/ConfirmActionCard.tsx. */
+  launchBundle?: LaunchCardFields;
 }
 
 const TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -49,6 +52,7 @@ export function createPendingAction(
   spendAffecting: boolean,
   spendDetails?: SpendDetails,
   imageHash?: string,
+  launchBundle?: LaunchCardFields,
 ): PendingAction {
   sweepExpired();
   const action: PendingAction = {
@@ -61,6 +65,7 @@ export function createPendingAction(
     spendAffecting,
     spendDetails,
     imageHash,
+    launchBundle,
   };
   store.set(action.id, action);
   return action;

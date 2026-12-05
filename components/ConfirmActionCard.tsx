@@ -7,8 +7,14 @@ import { dashboardIconStrokeWidth } from "@/lib/theme/dashboard";
 
 export type ActionResolution =
   | { status: "confirmed"; detail: string }
-  | { status: "cancelled" }
-  | { status: "error"; detail: string };
+  | { status: "cancelled"; detail?: string }
+  | { status: "error"; detail: string }
+  // launch_campaign only: part of the bundle succeeded before something
+  // failed (see app/api/meta/confirm-action/route.ts's
+  // handleLaunchCampaignResult). retryActionId, when present, points at a
+  // fresh pending action that resumes from whatever already succeeded -
+  // never silently abandons a half-built campaign.
+  | { status: "partial_failure"; detail: string; retryActionId?: string };
 
 /**
  * The confirmation gate's UI surface: a distinct card (never a plain text
@@ -30,23 +36,35 @@ export default function ConfirmActionCard({
   previewUrl?: string;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
+  // Which pending-action id the next request targets - starts as this
+  // card's own id, but moves to the retry action a partial_failure hands
+  // back, so "Retry remaining step(s)" / "Cancel the rest" act on that one
+  // instead (see app/api/meta/confirm-action/route.ts's
+  // handleLaunchCampaignResult). onResolve is still always keyed by the
+  // original action.id, so the chat page's "is there an unresolved action"
+  // check keeps working.
+  const [activeId, setActiveId] = useState(action.id);
+  const resolved = resolution?.status === "confirmed" || resolution?.status === "cancelled" || resolution?.status === "error";
 
   async function send(decision: "confirm" | "cancel") {
-    if (working || resolution) return;
+    if (working || resolved) return;
     setWorking(decision);
     try {
       const res = await fetch("/api/meta/confirm-action", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: action.id, decision }),
+        body: JSON.stringify({ id: activeId, decision }),
       });
       const data = await res.json();
       if (!res.ok) {
         onResolve(action.id, { status: "error", detail: data.error || "Something went wrong." });
         return;
       }
-      if (decision === "cancel") {
-        onResolve(action.id, { status: "cancelled" });
+      if (data.status === "partial_failure") {
+        if (data.retryActionId) setActiveId(data.retryActionId);
+        onResolve(action.id, { status: "partial_failure", detail: data.detail || "Something was left unfinished.", retryActionId: data.retryActionId });
+      } else if (decision === "cancel") {
+        onResolve(action.id, { status: "cancelled", detail: data.detail });
       } else {
         onResolve(action.id, { status: "confirmed", detail: data.detail || "Done." });
       }
@@ -77,7 +95,44 @@ export default function ConfirmActionCard({
           color: "var(--db-text-secondary)",
         }}
       >
-        Cancelled - nothing was changed on your Meta account.
+        {resolution.detail ?? "Cancelled - nothing was changed on your Meta account."}
+      </div>
+    );
+  }
+  if (resolution?.status === "partial_failure") {
+    return (
+      <div
+        className="mt-2 rounded-[var(--db-radius-card)] p-[var(--db-card-padding)]"
+        style={{ background: "var(--db-surface)", border: "var(--db-border-width) solid var(--db-warning-bg)" }}
+      >
+        <div className="mb-3 flex items-start gap-2 text-sm" style={{ color: "var(--db-warning-text)" }}>
+          <AlertTriangle size={16} strokeWidth={dashboardIconStrokeWidth} className="mt-0.5 shrink-0" />
+          <span>{resolution.detail}</span>
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => send("confirm")}
+            disabled={working !== null}
+            className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+            style={{ background: "var(--db-accent)" }}
+          >
+            {working === "confirm" ? "Retrying…" : "Retry remaining step(s)"}
+          </button>
+          <button
+            type="button"
+            onClick={() => send("cancel")}
+            disabled={working !== null}
+            className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-medium disabled:opacity-50"
+            style={{
+              background: "var(--db-surface-2)",
+              color: "var(--db-text-primary)",
+              border: "var(--db-border-width) solid var(--db-border)",
+            }}
+          >
+            {working === "cancel" ? "Stopping…" : "Stop here"}
+          </button>
+        </div>
       </div>
     );
   }
@@ -88,6 +143,107 @@ export default function ConfirmActionCard({
         style={{ background: "var(--db-danger-bg)", color: "var(--db-danger-text)" }}
       >
         ⚠️ {resolution.detail}
+      </div>
+    );
+  }
+
+  // launch_campaign proposes 3 objects (campaign + ad set + ad) at once -
+  // one card for the whole bundle, one Confirm/Cancel, instead of 3
+  // separate approvals. Every field below is action.launchBundle, which the
+  // server derived directly from the actual payload it will send to Meta
+  // (lib/launchCardFields.ts) - never restated independently here, so this
+  // card and whatever the chat said about the same proposal can't disagree.
+  if (action.launchBundle) {
+    const { campaignName, objective, adSetName, budgetLabel, dateRangeLabel, targetingSummary, creativeSummary } =
+      action.launchBundle;
+    return (
+      <div
+        className="mt-2 rounded-[var(--db-radius-card)] p-[var(--db-card-padding)]"
+        style={{ background: "var(--db-surface)", border: "var(--db-border-width) solid var(--db-warning-bg)" }}
+      >
+        <div className="mb-3 flex items-center gap-2">
+          <AlertTriangle size={18} strokeWidth={dashboardIconStrokeWidth} color="var(--db-warning-text)" />
+          <p className="text-[15px] font-semibold" style={{ color: "var(--db-text-primary)" }}>
+            Review before you launch
+          </p>
+        </div>
+
+        {previewUrl && (
+          // eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset
+          <img src={previewUrl} alt="" className="mb-3 h-28 w-full rounded-[var(--db-radius-card)] object-cover" />
+        )}
+
+        <dl className="mb-3 space-y-1.5 text-[14px]">
+          <div className="flex justify-between gap-3">
+            <dt style={{ color: "var(--db-text-secondary)" }}>Campaign</dt>
+            <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+              {campaignName} ({objective})
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt style={{ color: "var(--db-text-secondary)" }}>Ad set</dt>
+            <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+              {adSetName}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt style={{ color: "var(--db-text-secondary)" }}>Budget</dt>
+            <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+              {budgetLabel}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt style={{ color: "var(--db-text-secondary)" }}>Date range</dt>
+            <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+              {dateRangeLabel}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt style={{ color: "var(--db-text-secondary)" }}>Targeting</dt>
+            <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+              {targetingSummary}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt style={{ color: "var(--db-text-secondary)" }}>Ad</dt>
+            <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+              {creativeSummary}
+            </dd>
+          </div>
+        </dl>
+
+        <div
+          className="mb-3 flex items-start gap-2 rounded-[var(--db-radius-pill)] p-3 text-[13px] font-semibold"
+          style={{ background: "var(--db-warning-bg)", color: "var(--db-warning-text)" }}
+        >
+          <DollarSign size={16} strokeWidth={dashboardIconStrokeWidth} className="mt-0.5 shrink-0" />
+          <span>This creates all 3 pieces above and will spend money on your Meta ad account, billed to you by Meta.</span>
+        </div>
+
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => send("confirm")}
+            disabled={working !== null}
+            className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+            style={{ background: "var(--db-accent)" }}
+          >
+            {working === "confirm" ? "Approving…" : "Approve & launch"}
+          </button>
+          <button
+            type="button"
+            onClick={() => send("cancel")}
+            disabled={working !== null}
+            className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-medium disabled:opacity-50"
+            style={{
+              background: "var(--db-surface-2)",
+              color: "var(--db-text-primary)",
+              border: "var(--db-border-width) solid var(--db-border)",
+            }}
+          >
+            {working === "cancel" ? "Cancelling…" : "Cancel"}
+          </button>
+        </div>
       </div>
     );
   }

@@ -3,9 +3,10 @@ import { getCurrentUserId } from "@/lib/session";
 import { prisma } from "@/lib/db";
 import { resolveUserAdAccount } from "@/lib/adAccountAccess";
 import { startMetaAdsMcpSession } from "@/lib/mcp-client";
-import { consumePendingAction, discardPendingAction, getPendingAction } from "@/lib/pendingActions";
+import { createPendingAction, consumePendingAction, discardPendingAction, getPendingAction } from "@/lib/pendingActions";
 import { WRITE_TOOL_NAMES, enforceExecutionInvariants, type SpendDetails } from "@/lib/metaWriteGate";
 import { getCurrentTermsVersion } from "@/lib/legal";
+import type { LaunchCampaignBundleResult, LaunchStep } from "@/mcp-server/meta-client";
 
 // The only place in this app that is allowed to actually call a Meta write
 // tool. app/api/chat/route.ts never calls one directly - it only ever
@@ -56,6 +57,51 @@ function buildSuccessDetail(tool: string, input: Record<string, unknown>, result
   }
 }
 
+/**
+ * Plain-language status for a launch_campaign attempt that failed before
+ * anything at all was created (the "campaign" step itself) - this is an
+ * ordinary failure, same shape as any other write tool's error, no retry
+ * scaffolding needed since nothing exists yet to resume from.
+ */
+function buildFullFailureMessage(error?: string): string {
+  const reason = error || "something went wrong on Meta's side";
+  return `The campaign couldn't be created - ${reason}. Nothing was created or changed; try again, or tell me what to change.`;
+}
+
+/**
+ * Plain-language status for a launch_campaign attempt that got partway
+ * through before failing (point 3/4 of the Dec 2026 bug fix): says exactly
+ * which levels exist and which don't, in outcomes a non-technical user can
+ * act on - never a raw Meta API error, a tool name, or "nothing happened"
+ * when something in fact did.
+ */
+function buildPartialFailureMessage(failedStep: LaunchStep, error?: string): string {
+  const reason = error || "something went wrong on Meta's side";
+  switch (failedStep) {
+    case "ad_set":
+      return (
+        `The campaign was created, but the ad set (budget and targeting) couldn't be - ${reason}. ` +
+        "Nothing is live or spending yet. You can retry that step below, or tell me what to change."
+      );
+    case "creative":
+      return (
+        `The campaign and ad set were created, but the ad image and copy couldn't be turned into an ad yet - ${reason}. ` +
+        "Nothing is live or spending yet. You can retry that step below, or tell me what to change."
+      );
+    case "ad":
+      return (
+        `The campaign, ad set, and ad creative were all created, but the ad itself couldn't be - ${reason}. ` +
+        "Nothing is live or spending yet. You can retry that step below, or tell me what to change."
+      );
+    case "campaign":
+      return buildFullFailureMessage(error);
+  }
+}
+
+const LAUNCH_SUCCESS_DETAIL =
+  "Your campaign, ad set, and ad are all created and ready. Everything is paused for now, so nothing is " +
+  "spending yet - let me know in the chat when you'd like it to go live.";
+
 export async function POST(req: NextRequest) {
   const userId = await getCurrentUserId();
   if (!userId) {
@@ -75,11 +121,28 @@ export async function POST(req: NextRequest) {
   }
 
   if (decision === "cancel") {
-    // Discard unconditionally (including if it belongs to someone else, or
-    // is already gone) - a cancel never needs to reveal anything and never
-    // calls Meta either way.
+    // A launch_campaign retry (created by handleLaunchCampaignResult below,
+    // after a partial failure) already has real objects behind it on Meta -
+    // "nothing was changed" would be false for one of these, so check
+    // before discarding (read-only; still discarded unconditionally right
+    // after, including if it belongs to someone else or is already gone -
+    // a cancel never calls Meta either way).
+    const cancelled = getPendingAction(id);
+    const hadPartialProgress =
+      cancelled?.tool === "launch_campaign" &&
+      Boolean(
+        cancelled.input.existing_campaign_id || cancelled.input.existing_ad_set_id || cancelled.input.existing_creative_id,
+      );
     discardPendingAction(id);
-    return NextResponse.json({ status: "cancelled" });
+    return NextResponse.json({
+      status: "cancelled",
+      ...(hadPartialProgress
+        ? {
+            detail:
+              "Stopped here - whatever was already created stays as it is (paused, not spending). Nothing further was created.",
+          }
+        : {}),
+    });
   }
 
   // Check ownership before consuming - a mismatched request must not be able
@@ -145,6 +208,11 @@ export async function POST(req: NextRequest) {
 
   try {
     const text = await mcpSession.callTool(action.tool, enforcedInput);
+
+    if (action.tool === "launch_campaign") {
+      return await handleLaunchCampaignResult(userId, action, enforcedInput, text);
+    }
+
     if (text.startsWith("Error:")) {
       const errorMessage = text.replace(/^Error:\s*/, "");
       await logWriteAction(userId, action.tool, action.summary, enforcedInput, "error", errorMessage);
@@ -164,6 +232,81 @@ export async function POST(req: NextRequest) {
   } finally {
     await mcpSession.close();
   }
+}
+
+/**
+ * Interprets launch_campaign's structured result (see
+ * mcp-server/meta-client.ts's launchCampaignBundle) and turns it into one of
+ * three outcomes: full success, a plain failure (nothing was created), or a
+ * partial failure - which creates a fresh pending action carrying whatever
+ * was already created, so the UI can offer a retry that completes only the
+ * missing step(s) instead of ever abandoning a half-built campaign silently
+ * (point 3 of the Dec 2026 bug fix).
+ */
+async function handleLaunchCampaignResult(
+  userId: string,
+  action: { tool: string; summary: string; spendAffecting: boolean; spendDetails?: SpendDetails },
+  enforcedInput: Record<string, unknown>,
+  resultText: string,
+): Promise<NextResponse> {
+  let result: LaunchCampaignBundleResult | null = null;
+  try {
+    result = JSON.parse(resultText) as LaunchCampaignBundleResult;
+  } catch {
+    // Not JSON - fall through to the generic failure below.
+  }
+
+  if (!result || typeof result !== "object") {
+    await logWriteAction(userId, action.tool, action.summary, enforcedInput, "error", resultText);
+    return NextResponse.json(
+      { error: "Something went wrong building the campaign. Nothing was created; try again." },
+      { status: 502 },
+    );
+  }
+
+  if (!result.failedStep) {
+    await logWriteAction(userId, action.tool, action.summary, enforcedInput, "success", resultText);
+    if (action.spendAffecting) {
+      // extractResultId (used inside logSpendApproval) only recognizes a
+      // flat {id} shape - give it the campaign's id under that key so the
+      // audit row's objectId is the real campaign, not undefined.
+      await logSpendApproval(userId, action.tool, enforcedInput, JSON.stringify({ id: result.campaignId }), action.spendDetails);
+    }
+    return NextResponse.json({ status: "confirmed", detail: LAUNCH_SUCCESS_DETAIL });
+  }
+
+  await logWriteAction(userId, action.tool, action.summary, enforcedInput, "error", JSON.stringify(result));
+
+  const somethingCreated = Boolean(result.campaignId);
+  if (!somethingCreated) {
+    return NextResponse.json({ error: buildFullFailureMessage(result.error) }, { status: 502 });
+  }
+
+  // Partial: build a retry pending action that resumes from whatever level
+  // already succeeded, rather than ever leaving the user with an
+  // unexplained half-built campaign.
+  const retryInput: Record<string, unknown> = {
+    ...enforcedInput,
+    existing_campaign_id: result.campaignId,
+    existing_ad_set_id: result.adSetId,
+    existing_creative_id: result.creativeId,
+  };
+  const retry = createPendingAction(
+    userId,
+    "launch_campaign",
+    retryInput,
+    "Retry the remaining step(s) of this campaign launch.",
+    action.spendAffecting,
+    action.spendDetails,
+    undefined,
+    undefined,
+  );
+
+  return NextResponse.json({
+    status: "partial_failure",
+    detail: buildPartialFailureMessage(result.failedStep, result.error),
+    retryActionId: retry.id,
+  });
 }
 
 /**

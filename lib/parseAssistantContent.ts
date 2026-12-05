@@ -9,6 +9,17 @@ export interface ConfirmActionSpendDetails {
   dateRange: string;
 }
 
+/** The launch_campaign bundle card's display fields - see lib/launchCardFields.ts, which is the only place that derives them (directly from the real payload, never from model-generated text). */
+export interface ConfirmActionLaunchBundle {
+  campaignName: string;
+  objective: string;
+  adSetName: string;
+  budgetLabel: string;
+  dateRangeLabel: string;
+  targetingSummary: string;
+  creativeSummary: string;
+}
+
 export interface ConfirmAction {
   id: string;
   tool: string;
@@ -17,6 +28,8 @@ export interface ConfirmAction {
   spendDetails?: ConfirmActionSpendDetails;
   /** The uploaded image's Meta image_hash, when this proposed action includes one - lets the UI show a thumbnail. */
   imageHash?: string;
+  /** Only set for launch_campaign - shows the richer 3-object bundle card instead of the simpler spend-approval card. */
+  launchBundle?: ConfirmActionLaunchBundle;
 }
 
 export interface UploadConfirmed {
@@ -57,6 +70,20 @@ function isConfirmActionSpendDetails(value: unknown): value is ConfirmActionSpen
   return typeof v.objectName === "string" && typeof v.budget === "string" && typeof v.dateRange === "string";
 }
 
+function isConfirmActionLaunchBundle(value: unknown): value is ConfirmActionLaunchBundle {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.campaignName === "string" &&
+    typeof v.objective === "string" &&
+    typeof v.adSetName === "string" &&
+    typeof v.budgetLabel === "string" &&
+    typeof v.dateRangeLabel === "string" &&
+    typeof v.targetingSummary === "string" &&
+    typeof v.creativeSummary === "string"
+  );
+}
+
 function isConfirmAction(value: unknown): value is ConfirmAction {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
@@ -64,6 +91,7 @@ function isConfirmAction(value: unknown): value is ConfirmAction {
   if (typeof v.spendAffecting !== "boolean") return false;
   if (v.spendDetails !== undefined && !isConfirmActionSpendDetails(v.spendDetails)) return false;
   if (v.imageHash !== undefined && typeof v.imageHash !== "string") return false;
+  if (v.launchBundle !== undefined && !isConfirmActionLaunchBundle(v.launchBundle)) return false;
   return true;
 }
 

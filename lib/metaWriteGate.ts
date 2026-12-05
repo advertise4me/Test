@@ -1,4 +1,6 @@
 import "server-only";
+import { computeFixedDurationSchedule } from "@/lib/campaignScheduling";
+import { deriveLaunchCardFields, type LaunchCampaignPayload, type LaunchCardFields } from "@/lib/launchCardFields";
 
 // Everything about *which* Meta tools can spend real money and *how* a
 // proposed call is summarized / locked down before it ever reaches the
@@ -7,12 +9,13 @@ import "server-only";
 // (to re-apply the same invariants, hardcoded, right before the API call -
 // see enforceExecutionInvariants).
 
-/** The 7 tools in mcp-server/index.ts that create or edit something on Meta. Everything else (get_ad_account, list_campaigns, list_ad_sets, list_ads, get_insights) is read-only and executes immediately, unchanged. */
+/** The 8 tools in mcp-server/index.ts that create or edit something on Meta. Everything else (get_ad_account, list_campaigns, list_ad_sets, list_ads, get_insights) is read-only and executes immediately, unchanged. */
 export const WRITE_TOOL_NAMES = new Set([
   "create_campaign",
   "create_ad_set",
   "create_ad_creative",
   "create_ad",
+  "launch_campaign",
   "update_campaign",
   "update_ad_set",
   "update_ad_status",
@@ -49,6 +52,8 @@ export type PrepareWriteActionResult =
       spendAffecting: true;
       spendDetails: SpendDetails;
       imageHash?: string;
+      /** Only set for launch_campaign - the richer, 3-object card fields. See components/ConfirmActionCard.tsx. */
+      launchBundle?: LaunchCardFields;
     }
   | { ok: false; reason: string };
 
@@ -89,8 +94,152 @@ function dateRangePhrase(input: Input): string {
  * enforceExecutionInvariants below is what actually re-applies the PAUSED /
  * no-activate rules at execution time, independent of what's stored here.
  */
+
+/**
+ * launch_campaign's own preparation: builds the one canonical payload
+ * (LaunchCampaignPayload) that is later (a) shown on the card via
+ * deriveLaunchCardFields, (b) the audit-log record, and (c) - completely
+ * unchanged - what actually gets sent to Meta in
+ * app/api/meta/confirm-action/route.ts. There is deliberately only one
+ * place in the whole app that builds this object, so the chat's spoken
+ * explanation (built from the same cardFields below) and the card can never
+ * disagree - see point 7 of the Dec 2026 bug report.
+ *
+ * Returns a plain reason string (never a pending action / card) if the
+ * model's call is missing something required or is ambiguous - e.g. both a
+ * daily and a total budget - rather than ever showing a broken card as
+ * ready to approve.
+ */
+function prepareLaunchCampaign(input: Input): PrepareWriteActionResult {
+  const name = input.name;
+  const objective = input.objective;
+  const adSetName = input.ad_set_name;
+  const optimizationGoal = input.optimization_goal;
+  const adName = input.ad_name;
+  const link = input.link;
+  const message = input.message;
+  const imageHash = input.image_hash;
+
+  if (
+    typeof name !== "string" ||
+    !name.trim() ||
+    typeof objective !== "string" ||
+    typeof adSetName !== "string" ||
+    !adSetName.trim() ||
+    typeof optimizationGoal !== "string" ||
+    typeof adName !== "string" ||
+    !adName.trim() ||
+    typeof link !== "string" ||
+    typeof message !== "string" ||
+    !message.trim() ||
+    typeof imageHash !== "string" ||
+    !imageHash.trim()
+  ) {
+    return {
+      ok: false,
+      reason:
+        "launch_campaign is missing one or more required fields (name, objective, ad_set_name, optimization_goal, " +
+        "ad_name, link, message, image_hash). Fill in every field before proposing this - never call it partially.",
+    };
+  }
+
+  const hasDaily = typeof input.daily_budget === "number";
+  const hasTotal = typeof input.total_budget === "number";
+  const hasDuration = typeof input.duration_days === "number";
+  if (hasDaily && (hasTotal || hasDuration)) {
+    return {
+      ok: false,
+      reason:
+        "Set either daily_budget (an ongoing campaign) or total_budget + duration_days (a fixed-length test), never both.",
+    };
+  }
+  if (hasTotal !== hasDuration) {
+    return {
+      ok: false,
+      reason: "A fixed-length test needs both total_budget and duration_days - you set only one of the two.",
+    };
+  }
+  if (!hasDaily && !hasTotal) {
+    return {
+      ok: false,
+      reason: "A budget is required: either daily_budget, or total_budget together with duration_days.",
+    };
+  }
+
+  const now = new Date();
+  let dailyBudget: number | undefined;
+  let lifetimeBudget: number | undefined;
+  let endTime: string | undefined;
+  let startTime = now.toISOString();
+
+  if (hasDaily) {
+    dailyBudget = input.daily_budget as number;
+  } else {
+    try {
+      const schedule = computeFixedDurationSchedule(input.total_budget as number, input.duration_days as number, now);
+      lifetimeBudget = schedule.lifetimeBudget;
+      endTime = schedule.endTime;
+      startTime = schedule.startTime;
+    } catch (error) {
+      return { ok: false, reason: (error as Error).message };
+    }
+  }
+
+  const payload: LaunchCampaignPayload = {
+    name,
+    objective,
+    special_ad_categories: Array.isArray(input.special_ad_categories)
+      ? (input.special_ad_categories as string[])
+      : undefined,
+    ad_set_name: adSetName,
+    optimization_goal: optimizationGoal,
+    billing_event: typeof input.billing_event === "string" ? input.billing_event : undefined,
+    countries: Array.isArray(input.countries) ? (input.countries as string[]) : undefined,
+    custom_locations: Array.isArray(input.custom_locations)
+      ? (input.custom_locations as LaunchCampaignPayload["custom_locations"])
+      : undefined,
+    age_min: typeof input.age_min === "number" ? input.age_min : undefined,
+    age_max: typeof input.age_max === "number" ? input.age_max : undefined,
+    genders: Array.isArray(input.genders) ? (input.genders as Array<1 | 2>) : undefined,
+    daily_budget: dailyBudget,
+    lifetime_budget: lifetimeBudget,
+    end_time: endTime,
+    start_time: startTime,
+    ad_name: adName,
+    link,
+    message,
+    headline: typeof input.headline === "string" ? input.headline : undefined,
+    call_to_action: typeof input.call_to_action === "string" ? input.call_to_action : undefined,
+    image_hash: imageHash,
+  };
+
+  const cardFields = deriveLaunchCardFields(payload);
+  const summary =
+    `Build a new campaign "${cardFields.campaignName}" (${cardFields.objective}) with ad set "${cardFields.adSetName}" ` +
+    `— ${cardFields.budgetLabel}, ${cardFields.dateRangeLabel}, targeting: ${cardFields.targetingSummary} — and an ad ` +
+    `using the uploaded image (${cardFields.creativeSummary}). Everything is created PAUSED - nothing goes live or ` +
+    "spends until the user explicitly turns it on separately.";
+
+  return {
+    ok: true,
+    sanitizedInput: { ...payload } as Input,
+    summary,
+    spendAffecting: true,
+    spendDetails: {
+      objectName: `${cardFields.campaignName} / ${cardFields.adSetName}`,
+      budget: cardFields.budgetLabel,
+      dateRange: cardFields.dateRangeLabel,
+    },
+    launchBundle: cardFields,
+    imageHash,
+  };
+}
+
 export function prepareWriteAction(tool: string, input: Input, currency?: string): PrepareWriteActionResult {
   switch (tool) {
+    case "launch_campaign":
+      return prepareLaunchCampaign(input);
+
     case "create_campaign": {
       const budget = budgetPhrase(input, currency) ?? "no budget set here (ad sets will set their own)";
       return {
@@ -243,6 +392,11 @@ export function prepareWriteAction(tool: string, input: Input, currency?: string
  *    flow - an ACTIVE status is stripped rather than sent.
  *  - update_ad_status rejects ACTIVE outright (its only purpose besides
  *    pausing is resuming, so there's nothing left to strip it down to).
+ *  - launch_campaign has no status field in its schema at all (see
+ *    mcp-server/index.ts) - the campaign, ad set, and ad it creates are
+ *    unconditionally PAUSED in the tool handler itself. Any stray status-ish
+ *    key is stripped here too, defensively, in case a future schema change
+ *    adds one without updating this function.
  * Throws for the one case (update_ad_status + ACTIVE) that has no safe
  * partial action to fall back to - prepareWriteAction above already
  * refuses to create a pending action for that case, so this is defense in
@@ -253,6 +407,12 @@ export function enforceExecutionInvariants(tool: string, input: Input): Input {
 
   if (tool === "create_campaign" || tool === "create_ad_set" || tool === "create_ad") {
     result.status = "PAUSED";
+  }
+
+  if (tool === "launch_campaign") {
+    delete result.status;
+    delete result.ad_set_status;
+    delete result.ad_status;
   }
 
   if ((tool === "update_campaign" || tool === "update_ad_set") && result.status === "ACTIVE") {

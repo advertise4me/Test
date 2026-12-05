@@ -17,6 +17,7 @@ import {
   createCampaign,
   getAdAccount,
   getInsights,
+  launchCampaignBundle,
   listAdSets,
   listAds,
   listCampaigns,
@@ -585,6 +586,142 @@ server.registerTool(
   async ({ ad_set_id, name, creative_id, status }) => {
     try {
       return toolResult(await createAd(config, { adSetId: ad_set_id, name, creativeId: creative_id, status }));
+    } catch (error) {
+      return toolError(error);
+    }
+  },
+);
+
+server.registerTool(
+  "launch_campaign",
+  {
+    title: "Build and launch a complete new campaign (campaign + ad set + ad) in one call",
+    description:
+      "Builds a brand-new campaign end to end - the campaign, its ad set (targeting + budget), and one ad using " +
+      "an already-uploaded image - as a single proposal with a single confirmation. Use this instead of calling " +
+      "create_campaign, create_ad_set, create_ad_creative, and create_ad separately whenever the user wants a " +
+      "new campaign built from scratch; keep those individual tools for editing something that already exists. " +
+      "Everything is always created PAUSED - there is no status field, and nothing goes live through this tool. " +
+      "For an ongoing budget with no planned end date, set daily_budget. For a fixed-length test ('$70 for 7 " +
+      "days'), set total_budget (the whole amount) and duration_days instead - never set daily_budget then, and " +
+      "never try to compute an end date yourself; it's computed automatically from today's real date. Use the " +
+      "image_hash the user got back from a prior image upload in this conversation - never invent one.",
+    inputSchema: {
+      name: z.string().min(1).describe("Campaign name."),
+      objective: z.enum(CAMPAIGN_OBJECTIVES).describe("Campaign objective."),
+      special_ad_categories: z
+        .array(z.enum(SPECIAL_AD_CATEGORIES))
+        .optional()
+        .describe("Meta's regulated ad categories that apply, if any. Defaults to none."),
+
+      ad_set_name: z.string().min(1).describe("Ad set name."),
+      optimization_goal: z
+        .enum(OPTIMIZATION_GOALS)
+        .describe(
+          "What Meta optimizes delivery for, e.g. LINK_CLICKS for traffic, OFFSITE_CONVERSIONS for sales, " +
+            "LEAD_GENERATION for leads.",
+        ),
+      billing_event: z.enum(["IMPRESSIONS", "LINK_CLICKS"]).optional().describe("Defaults to IMPRESSIONS."),
+      countries: z.array(z.string().length(2)).optional().describe("ISO country codes to target, e.g. ['US']."),
+      custom_locations: z
+        .array(
+          z.object({
+            latitude: z.number(),
+            longitude: z.number(),
+            radius: z.number().positive(),
+            distance_unit: z.enum(["mile", "kilometer"]).optional(),
+          }),
+        )
+        .optional()
+        .describe("Radius-based locations, e.g. a city center + radius in miles."),
+      age_min: z.number().int().min(13).max(65).optional(),
+      age_max: z.number().int().min(13).max(65).optional(),
+      genders: z.array(z.union([z.literal(1), z.literal(2)])).optional().describe("1 = male, 2 = female. Omit for all genders."),
+
+      daily_budget: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe(
+          "Ongoing daily budget, in the ad account's currency minor unit (e.g. cents for USD). Use this for a " +
+            "campaign with no planned end date - never combine with total_budget/duration_days.",
+        ),
+      total_budget: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe(
+          "Total budget for a fixed-length test, in the ad account's currency minor unit (e.g. cents for USD), " +
+            "e.g. 7000 for $70. Must be set together with duration_days, never with daily_budget.",
+        ),
+      duration_days: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("Exact number of days a fixed-length test should run, starting now. Pair with total_budget."),
+      // The next two are computed server-side from total_budget + duration_days - the model should never set
+      // them directly. Declared here only so the already-computed values survive round-tripping through the
+      // confirmation flow (see lib/metaWriteGate.ts's prepareLaunchCampaign).
+      lifetime_budget: z.number().int().positive().optional().describe("Computed automatically - do not set this."),
+      end_time: z.string().optional().describe("Computed automatically - do not set this."),
+
+      ad_name: z.string().min(1).describe("Ad name."),
+      link: z
+        .string()
+        .url()
+        .describe("Where the ad's button sends people - a product or booking page URL from the business's site."),
+      message: z.string().min(1).describe("Primary text of the ad."),
+      headline: z.string().optional().describe("Short headline."),
+      call_to_action: z.enum(CALL_TO_ACTIONS).optional(),
+      image_hash: z.string().min(1).describe("From a prior image upload in this conversation - never invent one."),
+
+      // Retry-only fields, set internally when retrying just the missing step(s) of a prior partial failure -
+      // never set by the model.
+      existing_campaign_id: z.string().optional().describe("Internal retry use only - do not set this."),
+      existing_ad_set_id: z.string().optional().describe("Internal retry use only - do not set this."),
+      existing_creative_id: z.string().optional().describe("Internal retry use only - do not set this."),
+    },
+  },
+  async (args) => {
+    try {
+      const result = await launchCampaignBundle(config, {
+        campaign: {
+          name: args.name,
+          objective: args.objective,
+          specialAdCategories: args.special_ad_categories,
+        },
+        adSet: {
+          name: args.ad_set_name,
+          optimizationGoal: args.optimization_goal,
+          billingEvent: args.billing_event,
+          targeting: {
+            countries: args.countries,
+            customLocations: args.custom_locations,
+            ageMin: args.age_min,
+            ageMax: args.age_max,
+            genders: args.genders,
+          },
+          dailyBudget: args.daily_budget,
+          lifetimeBudget: args.lifetime_budget,
+          endTime: args.end_time,
+        },
+        ad: {
+          name: args.ad_name,
+          link: args.link,
+          message: args.message,
+          headline: args.headline,
+          callToAction: args.call_to_action,
+          imageHash: args.image_hash,
+        },
+        pageId,
+        existingCampaignId: args.existing_campaign_id,
+        existingAdSetId: args.existing_ad_set_id,
+        existingCreativeId: args.existing_creative_id,
+      });
+      return toolResult(result);
     } catch (error) {
       return toolError(error);
     }
