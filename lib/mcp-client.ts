@@ -40,6 +40,16 @@ export async function startMetaAdsMcpSession(config: {
     stderr: "pipe",
   });
 
+  // With stderr: "pipe", the SDK captures the child's stderr into an
+  // in-memory stream (transport.stderr) instead of inheriting the parent's -
+  // if nothing reads it, every console.error/log call made inside
+  // mcp-server/ (including Meta's own raw Graph API error logging) is
+  // silently discarded before it ever reaches this server's own console.
+  // Forward it through so a failure in the subprocess is never invisible.
+  transport.stderr?.on("data", (chunk: Buffer) => {
+    process.stderr.write(`[meta-ads-mcp] ${chunk}`);
+  });
+
   const client = new Client({ name: "ads-chat-web", version: "0.1.0" });
   await client.connect(transport);
 

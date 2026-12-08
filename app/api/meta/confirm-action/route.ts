@@ -227,6 +227,7 @@ export async function POST(req: NextRequest) {
 
     if (text.startsWith("Error:")) {
       const errorMessage = text.replace(/^Error:\s*/, "");
+      console.error(`confirm-action: ${action.tool} failed`, { userId, input: enforcedInput, errorMessage });
       await logWriteAction(userId, action.tool, action.summary, enforcedInput, "error", errorMessage);
       return NextResponse.json({ error: errorMessage }, { status: 502 });
     }
@@ -239,6 +240,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ status: "confirmed", detail });
   } catch (error) {
     const message = (error as Error).message || "Something went wrong talking to Meta.";
+    console.error(`confirm-action: ${action.tool} threw`, error);
     await logWriteAction(userId, action.tool, action.summary, enforcedInput, "error", message);
     return NextResponse.json({ error: message }, { status: 500 });
   } finally {
@@ -269,6 +271,7 @@ async function handleLaunchCampaignResult(
   }
 
   if (!result || typeof result !== "object") {
+    console.error("confirm-action: launch_campaign returned non-JSON result", { userId, resultText });
     await logWriteAction(userId, action.tool, action.summary, enforcedInput, "error", resultText);
     return NextResponse.json(
       { error: "Something went wrong building the campaign. Nothing was created; try again." },
@@ -287,6 +290,7 @@ async function handleLaunchCampaignResult(
     return NextResponse.json({ status: "confirmed", detail: LAUNCH_SUCCESS_DETAIL });
   }
 
+  console.error("confirm-action: launch_campaign failed", { userId, failedStep: result.failedStep, error: result.error });
   await logWriteAction(userId, action.tool, action.summary, enforcedInput, "error", JSON.stringify(result));
 
   const somethingCreated = Boolean(result.campaignId);
