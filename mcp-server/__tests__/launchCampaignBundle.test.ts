@@ -118,6 +118,25 @@ describe("launchCampaignBundle", () => {
     expect(params.get("name")).toBe("God and the Executive");
   });
 
+  // Dec 2026 bug fix: launch_campaign always puts the budget on the ad set (never the
+  // campaign), so the campaign-creation call must always explicitly disable ad-set budget
+  // sharing or Meta rejects it with error_subcode 4834011 ("Invalid parameter").
+  it("explicitly disables ad-set budget sharing on the campaign-creation call", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
+      if (url.includes("/adsets")) return jsonResponse({ id: "adset_1" });
+      if (url.includes("/adcreatives")) return jsonResponse({ id: "creative_1" });
+      if (url.includes("/ads")) return jsonResponse({ id: "ad_1" });
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    await launchCampaignBundle(config, baseInput());
+
+    const campaignCall = fetchMock.mock.calls.find(([url]) => (url as string).includes("/campaigns"));
+    const params = new URLSearchParams(String(campaignCall?.[1]?.body));
+    expect(params.get("is_adset_budget_sharing_enabled")).toBe("false");
+  });
+
   it("deliberately fails ad set creation and reports a partial failure that keeps the created campaign id", async () => {
     fetchMock.mockImplementation(async (url: string) => {
       if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });

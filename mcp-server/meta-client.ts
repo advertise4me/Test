@@ -244,11 +244,22 @@ export interface GraphListResult<T> {
   paging?: { cursors?: { before?: string; after?: string }; next?: string };
 }
 
+// Meta's list edges (campaigns/adsets/ads) return DELETED objects right alongside live ones
+// unless effective_status is explicitly filtered - and a DELETED object then can't be queried
+// for insights or other sub-connections (error_subcode 1815001, "Requesting for deleted objects
+// is not supported in this endpoint"). ARCHIVED objects are deliberately left in: archiving
+// (unlike deleting) is meant to keep an object's reporting history available.
+function excludeDeleted<T extends { effective_status?: unknown }>(
+  result: GraphListResult<T>,
+): GraphListResult<T> {
+  return { ...result, data: result.data.filter((item) => item.effective_status !== "DELETED") };
+}
+
 export async function listCampaigns(
   config: MetaClientConfig,
   opts: ListOptions & { statusFilter?: string[] } = {},
 ) {
-  return graphGet<GraphListResult<Record<string, unknown>>>(
+  const result = await graphGet<GraphListResult<Record<string, unknown>>>(
     `/${config.adAccountId}/campaigns`,
     config.accessToken,
     {
@@ -258,6 +269,9 @@ export async function listCampaigns(
       effective_status: opts.statusFilter ? JSON.stringify(opts.statusFilter) : undefined,
     },
   );
+  // Only apply the default DELETED exclusion when the caller didn't ask for specific
+  // statuses themselves - an explicit statusFilter (e.g. ["DELETED"]) is respected as-is.
+  return opts.statusFilter ? result : excludeDeleted(result);
 }
 
 export async function listAdSets(
@@ -265,11 +279,12 @@ export async function listAdSets(
   opts: ListOptions & { campaignId?: string } = {},
 ) {
   const node = opts.campaignId ?? config.adAccountId;
-  return graphGet<GraphListResult<Record<string, unknown>>>(
+  const result = await graphGet<GraphListResult<Record<string, unknown>>>(
     `/${node}/adsets`,
     config.accessToken,
     { fields: ADSET_FIELDS, limit: opts.limit ?? 50, after: opts.after },
   );
+  return excludeDeleted(result);
 }
 
 export async function listAds(
@@ -277,10 +292,12 @@ export async function listAds(
   opts: ListOptions & { adSetId?: string; campaignId?: string } = {},
 ) {
   const node = opts.adSetId ?? opts.campaignId ?? config.adAccountId;
-  const result = await graphGet<GraphListResult<Record<string, unknown>>>(
-    `/${node}/ads`,
-    config.accessToken,
-    { fields: AD_FIELDS, limit: opts.limit ?? 50, after: opts.after },
+  const result = excludeDeleted(
+    await graphGet<GraphListResult<Record<string, unknown>>>(
+      `/${node}/ads`,
+      config.accessToken,
+      { fields: AD_FIELDS, limit: opts.limit ?? 50, after: opts.after },
+    ),
   );
   return {
     ...result,
@@ -375,6 +392,12 @@ export interface CreateCampaignInput {
 }
 
 export async function createCampaign(config: MetaClientConfig, input: CreateCampaignInput) {
+  // Meta requires an explicit true/false for is_adset_budget_sharing_enabled whenever the
+  // campaign itself has no budget (budget lives at the ad-set level instead) - omitting it
+  // fails with error_subcode 4834011 ("Invalid parameter"). We always want false: true would
+  // let ad sets silently share up to 20% of each other's budget (Meta's "Advantage" behavior),
+  // which this app never designed for and doesn't explain to users.
+  const hasCampaignBudget = input.dailyBudget !== undefined || input.lifetimeBudget !== undefined;
   return graphPost<{ id: string }>(`/${config.adAccountId}/campaigns`, config.accessToken, {
     name: input.name,
     objective: input.objective,
@@ -382,6 +405,7 @@ export async function createCampaign(config: MetaClientConfig, input: CreateCamp
     special_ad_categories: JSON.stringify(input.specialAdCategories ?? []),
     daily_budget: input.dailyBudget !== undefined ? String(input.dailyBudget) : undefined,
     lifetime_budget: input.lifetimeBudget !== undefined ? String(input.lifetimeBudget) : undefined,
+    is_adset_budget_sharing_enabled: hasCampaignBudget ? undefined : "false",
   });
 }
 
@@ -651,6 +675,10 @@ export async function migrateCampaignBudgetToAdSets(
   });
   return graphPost<{ success: boolean }>(`/${campaignId}`, config.accessToken, {
     adset_budgets: JSON.stringify(adsetBudgets),
+    // Same requirement as createCampaign above: this call turns the campaign-level budget
+    // OFF, so Meta needs an explicit true/false here too. false keeps ad-set budgets
+    // independent instead of letting them share up to 20% of each other's budget.
+    is_adset_budget_sharing_enabled: "false",
   });
 }
 

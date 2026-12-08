@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  createCampaign,
   deleteOrArchiveVerifiedObject,
   getObjectName,
   migrateCampaignBudgetToAdSets,
@@ -60,11 +61,68 @@ describe("migrateCampaignBudgetToAdSets", () => {
     expect(JSON.parse(body.get("adset_budgets")!)).toEqual([{ adset_id: "as_1", lifetime_budget: "7000" }]);
   });
 
+  // Dec 2026 bug fix: Meta rejects this call with error_subcode 4834011 ("Invalid
+  // parameter") unless is_adset_budget_sharing_enabled is explicitly true/false - this
+  // call always turns the campaign-level budget off, so it must always send false.
+  it("explicitly disables ad-set budget sharing, since this always turns off the campaign budget", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ success: true }));
+
+    await migrateCampaignBudgetToAdSets(config, "campaign_1", [{ adSetId: "as_1", dailyBudget: 2500 }]);
+
+    const body = new URLSearchParams(String(fetchMock.mock.calls[0][1].body));
+    expect(body.get("is_adset_budget_sharing_enabled")).toBe("false");
+  });
+
   it("propagates a Meta API error (e.g. a bad campaign id) rather than swallowing it", async () => {
     fetchMock.mockResolvedValue(jsonResponse({ error: { message: "Invalid parameter", code: 100 } }, false));
     await expect(migrateCampaignBudgetToAdSets(config, "bad_id", [{ adSetId: "as_1", dailyBudget: 100 }])).rejects.toThrow(
       "Invalid parameter",
     );
+  });
+});
+
+describe("createCampaign - is_adset_budget_sharing_enabled", () => {
+  // Dec 2026 bug fix: Meta's Graph API rejects POST /act_<id>/campaigns with
+  // error_subcode 4834011 ("Invalid parameter") unless is_adset_budget_sharing_enabled is
+  // explicitly true/false whenever the campaign itself has no budget (budget lives on its
+  // ad sets instead). We always want false - true would let ad sets silently share up to
+  // 20% of each other's budget, which this app never designed for or explained to users.
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("sends is_adset_budget_sharing_enabled=false when no campaign-level budget is set", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ id: "campaign_1" }));
+
+    await createCampaign(config, { name: "Fixed-length test", objective: "OUTCOME_TRAFFIC" });
+
+    const body = new URLSearchParams(String(fetchMock.mock.calls[0][1].body));
+    expect(body.get("is_adset_budget_sharing_enabled")).toBe("false");
+  });
+
+  it("omits is_adset_budget_sharing_enabled when a campaign-level daily budget is set", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ id: "campaign_1" }));
+
+    await createCampaign(config, { name: "CBO campaign", objective: "OUTCOME_TRAFFIC", dailyBudget: 2000 });
+
+    const body = new URLSearchParams(String(fetchMock.mock.calls[0][1].body));
+    expect(body.has("is_adset_budget_sharing_enabled")).toBe(false);
+  });
+
+  it("omits is_adset_budget_sharing_enabled when a campaign-level lifetime budget is set", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ id: "campaign_1" }));
+
+    await createCampaign(config, { name: "CBO campaign", objective: "OUTCOME_TRAFFIC", lifetimeBudget: 7000 });
+
+    const body = new URLSearchParams(String(fetchMock.mock.calls[0][1].body));
+    expect(body.has("is_adset_budget_sharing_enabled")).toBe(false);
   });
 });
 
