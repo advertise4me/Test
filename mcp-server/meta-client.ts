@@ -639,6 +639,44 @@ export async function setObjectStatus(
   return graphPost<{ success: boolean }>(`/${objectId}`, config.accessToken, { status });
 }
 
+/** Just enough to confirm an id actually refers to the object the confirmation card showed. */
+export async function getObjectName(
+  config: Pick<MetaClientConfig, "accessToken">,
+  objectId: string,
+) {
+  return graphGet<{ id: string; name?: string }>(`/${objectId}`, config.accessToken, {
+    fields: "id,name",
+  });
+}
+
+/**
+ * The confirmation card's object_name/lifetime_spend come straight from the
+ * model's own tool-call input (lib/metaWriteGate.ts's prepareDeleteOrArchive)
+ * and are never otherwise checked against the object_id that actually gets
+ * executed - a card can show the right name while object_id itself is stale,
+ * mistyped, or points at a different object (e.g. a model mistranscribing an
+ * 18-digit Meta id when restating it in a later turn). DELETED is permanent,
+ * so this re-fetches the object by id and refuses to proceed if its real
+ * name doesn't match what the user actually confirmed, rather than ever
+ * sending the status change on an unverified id.
+ */
+export async function deleteOrArchiveVerifiedObject(
+  config: MetaClientConfig,
+  objectId: string,
+  expectedName: string,
+  status: DeleteOrArchiveStatus,
+) {
+  const current = await getObjectName(config, objectId);
+  if (!current.name || current.name !== expectedName) {
+    throw new MetaApiError(
+      `Refusing to ${status === "DELETED" ? "delete" : "archive"} - the object now at this id is ` +
+        `"${current.name ?? "unknown"}", not "${expectedName}". Look it up again (list_campaigns/list_ad_sets/` +
+        "list_ads) and confirm with the user before retrying.",
+    );
+  }
+  return setObjectStatus(config, objectId, status);
+}
+
 // --- launch_campaign: build a whole new campaign (campaign + ad set + ad) in one call ----
 
 export type LaunchStep = "campaign" | "ad_set" | "creative" | "ad";

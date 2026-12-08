@@ -15,6 +15,7 @@ import {
   createAdCreative,
   createAdSet,
   createCampaign,
+  deleteOrArchiveVerifiedObject,
   getAdAccount,
   getInsights,
   launchCampaignBundle,
@@ -23,7 +24,6 @@ import {
   listCampaigns,
   migrateCampaignBudgetToAdSets,
   normalizeAdAccountId,
-  setObjectStatus,
   updateAdSet,
   updateAdStatus,
   updateCampaign,
@@ -826,12 +826,12 @@ server.registerTool(
         .describe("Computed automatically - do not set this."),
     },
   },
-  async ({ object_id, meta_status }) => {
+  async ({ object_id, object_name, meta_status }) => {
     if (!meta_status) {
       return toolError("meta_status was not computed - this should never happen; do not set it yourself and retry.");
     }
     try {
-      return toolResult(await setObjectStatus(config, object_id, meta_status));
+      return toolResult(await deleteOrArchiveVerifiedObject(config, object_id, object_name, meta_status));
     } catch (error) {
       return toolError(error);
     }

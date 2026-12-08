@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { migrateCampaignBudgetToAdSets, setObjectStatus } from "../meta-client";
+import {
+  deleteOrArchiveVerifiedObject,
+  getObjectName,
+  migrateCampaignBudgetToAdSets,
+  setObjectStatus,
+  updateCampaign,
+} from "../meta-client";
 
 // Exercises the two Dec 2026 follow-up write calls against a mocked fetch -
 // never real Meta credentials - so the exact request shape sent to Meta's
@@ -87,5 +93,117 @@ describe("setObjectStatus", () => {
     await setObjectStatus(config, "adset_1", "ARCHIVED");
     const [, init] = fetchMock.mock.calls[0];
     expect(new URLSearchParams(String(init.body)).get("status")).toBe("ARCHIVED");
+  });
+
+  // Regression guard for the Dec 2026 "delete fails with Meta's generic
+  // object-not-found error" investigation: the request setObjectStatus
+  // builds must stay byte-for-byte consistent with every other known-working
+  // write call's shape (same base URL/version, same method, same headers,
+  // same access_token attachment via the shared graphPost helper) rather
+  // than ever drifting into a one-off construction (e.g. a raw HTTP DELETE,
+  // or a call that forgets access_token) that would produce exactly this
+  // kind of "looks like no permission" error even for a real object.
+  it("builds a request structurally identical to another known-working status-changing call (updateCampaign)", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ success: true }));
+    await setObjectStatus(config, "campaign_1", "DELETED");
+    const [deleteUrl, deleteInit] = fetchMock.mock.calls[0];
+
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValue(jsonResponse({ success: true }));
+    await updateCampaign(config, "campaign_1", { status: "PAUSED" });
+    const [updateUrl, updateInit] = fetchMock.mock.calls[0];
+
+    // Both calls target the same object id ("campaign_1"), so the full URL
+    // (origin + API version + object id, no query string) must match
+    // exactly - any divergence here would mean one of them is hitting a
+    // different base URL or API version.
+    expect(String(deleteUrl).split("?")[0]).toBe(String(updateUrl).split("?")[0]);
+    expect(deleteInit.method).toBe(updateInit.method);
+    expect(deleteInit.method).toBe("POST");
+    expect(deleteInit.headers).toEqual(updateInit.headers);
+    const deleteBody = new URLSearchParams(String(deleteInit.body));
+    const updateBody = new URLSearchParams(String(updateInit.body));
+    expect(deleteBody.get("access_token")).toBe(config.accessToken);
+    expect(updateBody.get("access_token")).toBe(config.accessToken);
+  });
+});
+
+describe("getObjectName", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("GETs id,name for the object with access_token attached, same as any other read call", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ id: "campaign_1", name: "7 Day Test" }));
+    await getObjectName(config, "campaign_1");
+    const [url] = fetchMock.mock.calls[0];
+    const parsed = new URL(String(url));
+    expect(parsed.pathname).toContain("/campaign_1");
+    expect(parsed.searchParams.get("fields")).toBe("id,name");
+    expect(parsed.searchParams.get("access_token")).toBe(config.accessToken);
+  });
+});
+
+describe("deleteOrArchiveVerifiedObject", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("fetches the object's real name, confirms it matches, then sends the status change", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ id: "campaign_1", name: "7 Day Test" }))
+      .mockResolvedValueOnce(jsonResponse({ success: true }));
+
+    await deleteOrArchiveVerifiedObject(config, "campaign_1", "7 Day Test", "DELETED");
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [, postInit] = fetchMock.mock.calls[1];
+    expect(new URLSearchParams(String(postInit.body)).get("status")).toBe("DELETED");
+  });
+
+  it("refuses to delete/archive, and never sends the status POST, when the real name doesn't match", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "campaign_1", name: "Some Other Campaign" }));
+
+    await expect(
+      deleteOrArchiveVerifiedObject(config, "campaign_1", "7 Day Test", "DELETED"),
+    ).rejects.toThrow(/Some Other Campaign/);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("propagates a genuine Meta API error from the lookup (e.g. a stale/garbled id) without ever POSTing", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          error: {
+            message:
+              "Unsupported post request. Object with ID '120237824901234567' does not exist, cannot be loaded " +
+              "due to missing permissions, or does not support this operation.",
+            code: 100,
+          },
+        },
+        false,
+      ),
+    );
+
+    await expect(
+      deleteOrArchiveVerifiedObject(config, "120237824901234567", "7 Day Test", "DELETED"),
+    ).rejects.toThrow("does not exist");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
