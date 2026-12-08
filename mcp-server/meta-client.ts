@@ -502,6 +502,11 @@ function buildTargetingSpec(targeting: SimpleTargeting): Record<string, unknown>
   if (targeting.genders?.length) spec.genders = targeting.genders;
   // publisher_platforms / positions deliberately omitted - Meta defaults to
   // automatic placements across Facebook and Instagram, which is what we want.
+  // Meta now requires an explicit opt-in/out of Advantage Audience (error_subcode
+  // 1870227) on every ad set. Always 0 (disabled): the review card promises the
+  // user the exact location/age/gender shown, and Advantage Audience would let
+  // Meta silently broaden targeting past that.
+  spec.targeting_automation = { advantage_audience: 0 };
   return spec;
 }
 

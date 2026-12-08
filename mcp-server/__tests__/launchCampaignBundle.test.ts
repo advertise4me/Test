@@ -161,6 +161,28 @@ describe("launchCampaignBundle", () => {
     expect(params.has("bid_constraints")).toBe(false);
   });
 
+  // Dec 2026 bug fix: Meta now rejects ad-set creation with error_subcode
+  // 1870227 ("Advantage Audience Flag Required") unless targeting explicitly
+  // opts in/out of Advantage Audience. Always 0 (disabled) - the review card
+  // promises the user the exact location/age/gender shown, and Advantage
+  // Audience would let Meta silently broaden targeting past that.
+  it("explicitly disables Advantage Audience in the targeting spec on the ad-set-creation call", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
+      if (url.includes("/adsets")) return jsonResponse({ id: "adset_1" });
+      if (url.includes("/adcreatives")) return jsonResponse({ id: "creative_1" });
+      if (url.includes("/ads")) return jsonResponse({ id: "ad_1" });
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    await launchCampaignBundle(config, baseInput());
+
+    const adSetCall = fetchMock.mock.calls.find(([url]) => (url as string).includes("/adsets"));
+    const params = new URLSearchParams(String(adSetCall?.[1]?.body));
+    const targeting = JSON.parse(params.get("targeting") as string);
+    expect(targeting.targeting_automation.advantage_audience).toBe(0);
+  });
+
   it("deliberately fails ad set creation and reports a partial failure that keeps the created campaign id", async () => {
     fetchMock.mockImplementation(async (url: string) => {
       if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
