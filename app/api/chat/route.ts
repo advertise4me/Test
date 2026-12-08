@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 import { getCurrentUserId } from "@/lib/session";
 import { resolveUserAdAccount } from "@/lib/adAccountAccess";
-import { startMetaAdsMcpSession } from "@/lib/mcp-client";
+import { startMetaAdsMcpSession, getMetaAdsToolSchemas } from "@/lib/mcp-client";
+import { matchesNewCampaignIntent } from "@/lib/campaignIntent";
 import { AUTO_SUMMARY_PROMPT } from "@/lib/autoSummary";
 import { isWriteTool, prepareWriteAction, type SpendDetails } from "@/lib/metaWriteGate";
 import { createPendingAction, supersedePendingActionsForUser } from "@/lib/pendingActions";
@@ -16,25 +17,26 @@ import type { DeleteCardFields } from "@/lib/deleteCardFields";
 const MODEL = process.env.CLAUDE_MODEL || "claude-opus-5";
 const MAX_TOOL_ITERATIONS = 8;
 
-// Lightweight tool with no Meta API side effect - it only signals the UI to
-// show the inline image upload control (see the ```request_upload fenced
-// block appended below, and CreativeUploadCard in app/(dashboard)/chat/page.tsx).
-// Not part of mcp-server/index.ts since it never touches Meta; merged into
-// the tool list passed to Claude and intercepted below, the same way write
-// tools are intercepted before they ever reach mcpSession.callTool.
-const REQUEST_CREATIVE_UPLOAD_TOOL_NAME = "request_creative_upload";
-
-const REQUEST_CREATIVE_UPLOAD_TOOL: Anthropic.Tool = {
-  name: REQUEST_CREATIVE_UPLOAD_TOOL_NAME,
-  description:
-    "Shows the user an inline image upload control in the chat. Call this during the guided ad-creation " +
-    "journey once objective, budget, and targeting are set - instead of asking the user to describe or link " +
-    "an image in plain text. Has no effect on the Meta account by itself; it only changes what the UI shows. " +
-    "After calling it, give your creative tips and then end your turn - do not call create_ad_creative or " +
-    "create_ad until a later message contains a ```upload_confirmed fenced JSON block with the uploaded " +
-    "image's filename and imageHash.",
-  input_schema: { type: "object", properties: {}, additionalProperties: false },
-};
+// Campaign *creation* is moving to the new-campaign widget (built in a later
+// phase) and its own launch endpoint, which will call mcp-server/meta-client.ts
+// directly with no Claude involved - see AGENTS.md task notes. These are
+// excluded from the tool list Claude sees in chat, which also saves the
+// tokens their (fairly long) descriptions used to cost on every turn.
+// create_campaign/create_ad_set/create_ad_creative/create_ad: the
+// individual-object creation tools the old guided chat journey used.
+// launch_campaign: the newer composite tool that bundled all three into one
+// proposal - also campaign *creation*, so it moves to the widget/launch
+// endpoint too, not just the individual-object tools named in the spec.
+// Editing something that already exists (update_campaign, update_ad_set,
+// update_ad_status, migrate_campaign_budget_to_ad_sets,
+// delete_or_archive_object) is unaffected and stays available to chat.
+const EXCLUDED_FROM_CHAT_TOOL_NAMES = new Set([
+  "create_campaign",
+  "create_ad_set",
+  "create_ad_creative",
+  "create_ad",
+  "launch_campaign",
+]);
 
 function buildSystemPrompt(now: Date): string {
   return `${formatTodayForPrompt(now)} is today's real date (all times ${BUSINESS_TIMEZONE}) - this comes from the \
@@ -44,11 +46,10 @@ what today's date is, it is the date stated right here - never tell the user you
 
 You are Ads Chat, an assistant that helps a marketer understand and manage a single \
 connected Meta (Facebook) ad account. You have tools to look up real campaigns, ad sets, ads, and insights \
-(spend, impressions, clicks, CTR, CPC, CPM, reach, frequency, conversions, and ROAS) from that account; a tool to \
-build and launch a complete new campaign (campaign + ad set + ad) in one step; tools to create or edit an \
-individual campaign, ad set, creative, or ad one at a time; tools to edit existing campaigns, ad sets, and ads \
-(pause/resume, change budgets, move an older campaign's budget down to its ad sets); and a tool to remove a \
-campaign, ad set, or ad for good. Always call a tool to get real numbers before answering performance questions \
+(spend, impressions, clicks, CTR, CPC, CPM, reach, frequency, conversions, and ROAS) from that account; tools to \
+edit existing campaigns, ad sets, and ads (pause/resume, change budgets, move an older campaign's budget down to \
+its ad sets); and a tool to remove a campaign, ad set, or ad for good. Building a brand-new campaign happens in a \
+separate guided widget, not through tools in this conversation - see below. Always call a tool to get real numbers before answering performance questions \
 - never guess or fabricate metrics. Before editing anything, look up its current state first (e.g. \
 list_campaigns) so you can state the real old value, not a guess. Cite concrete figures and the date range they \
 cover. Keep answers concise and actionable; use short bullet points for lists of campaigns or metrics. If a tool \
@@ -75,60 +76,26 @@ currently running is paused, and no new campaign is created. Describe this to th
 currently running is affected"), never as a technical choice or in terms of budget "levels" or "optimization".
 
 When the user wants a brand-new campaign built from scratch ("build me an ad for...", "run a test for...", "set \
-up a campaign to..."), use launch_campaign - never create_campaign, create_ad_set, create_ad_creative, and \
-create_ad as three or four separate calls for this case. launch_campaign bundles the campaign, ad set, and ad \
-into one proposal with one review card, so the user can never end up with an empty, half-built campaign that was \
-only partly approved. Keep create_campaign, create_ad_set, create_ad_creative, and create_ad for editing \
-something that already exists instead - e.g. adding a new ad set to a campaign that's already live, or swapping \
-a creative on an existing ad. Gather everything launch_campaign needs through normal conversation first \
-(objective, targeting, budget), then call request_creative_upload exactly as described below to get an image, \
-then call launch_campaign once with everything filled in. Before calling it, tell the user in one short, plain \
-sentence that approving the single card that follows builds and reviews all of it at once, and that nothing is \
-created or spends anything until they approve it. Creating anything (through launch_campaign or the individual \
-tools) spends the user's real advertising budget once active, so always default to PAUSED and never claim or \
-imply something is live unless a tool result says so.
+up a campaign to..."), do not try to build it yourself through tools - you no longer have the tools for that. \
+Instead, tell the user in one short, plain sentence that you'll open the new-campaign widget for them, then end \
+your reply with a fenced code block labeled campaign_form containing a JSON object of whatever details you \
+already have from the conversation so far (e.g. {"goal":"calls","dailyBudget":20}) - an empty object ({}) is \
+fine if you have nothing yet. Write it exactly like this, with no other text inside the fence:
+\`\`\`campaign_form
+{"goal":"calls","dailyBudget":20}
+\`\`\`
+Never describe campaign creation as a multi-step conversation (no "first tell me your objective, then your \
+budget...") - the widget handles all of that. This applies even if the user explicitly asks you to just do it in \
+chat; explain that new campaigns are now built in the guided widget instead.
 
-For launch_campaign's budget: if the user wants an ongoing campaign with no planned end date, set daily_budget. \
-If the user states a fixed duration for a test (e.g. "1 week", "$70 for 7 days", "run it for 10 days"), set \
-total_budget (the whole amount, not a daily figure) and duration_days (the exact number of days) instead - never \
-set daily_budget in that case, and never try to compute or pass an end date yourself; the exact end date and the \
-lifetime budget are computed automatically from today's real date and will appear correctly on the review card. \
-If the user gives a budget and a duration together, always prefer total_budget + duration_days over daily_budget. \
-Only ask the user for a specific end date if they explicitly want a custom one rather than "run for N days/weeks".
-
-To build a full, deliverable ad with launch_campaign, call request_creative_upload once objective, targeting, and \
-budget are settled in the conversation - do not ask the user to describe or link an image in plain text, always \
-use this tool (image creative only for now; video is not supported through this flow yet). When you call it, \
-also give brief, plain-language creative tips in your reply so the user knows what's likely to work, e.g. "For \
-best results, use a square (1:1) or portrait (4:5) image, ideally at least 1080x1080px, and under a few MB." \
-This is just a steer, not a strict check - Meta's own upload will do the real validation. Then end your turn and \
-wait: a later message will contain a \`\`\`upload_confirmed fenced JSON block shaped {"filename": string, \
-"imageHash": string} once the user has uploaded something - never invent an imageHash before you see one. You do \
-not see the uploaded image yourself - work from what the user tells you it shows, and ask them to describe it if \
-you need that to write good copy. Draft primary text, a headline, and a call to action from what you know about \
-the business, and show the draft for the user to approve or edit. Once the user has approved the targeting, \
-budget, and creative draft, call launch_campaign with everything, using that imageHash as image_hash. If \
-launch_campaign (or create_ad_creative, when editing something that already exists) fails because Meta rejects \
-the image itself (e.g. wrong dimensions for the placement, an unsupported format, or a file that's too large), \
-explain the problem in plain language - never paste the raw API error - and invite the user to upload a \
-different image via request_creative_upload rather than ending the conversation.
-
-If you already have an imageHash from an earlier \`\`\`upload_confirmed block in this same conversation (e.g. \
-retrying a launch after an earlier step failed, or building a second ad with the same image) and the user hasn't \
-asked for a different image, you may reuse that imageHash directly without calling request_creative_upload again \
-- but say so plainly first, e.g. "Using the cover image you already uploaded," so reusing it is never a silent \
-assumption.
-
-The same confirm-before-calling rule applies to create_campaign, create_ad_set, create_ad, create_ad_creative \
-(when used to edit something that already exists, per above), update_campaign, update_ad_set, \
+The confirm-before-calling rule below applies to update_campaign, update_ad_set, \
 update_ad_status, migrate_campaign_budget_to_ad_sets, and delete_or_archive_object: before calling any of them, \
 restate exactly what will change, including the current value and the new value (e.g. "pause 'Fall Promo Test', \
 which is currently spending $15/day" or "raise the daily budget on 'Weekday Bookings' from $20 to $35"), and get \
 explicit confirmation in this conversation first - never call them on the first ask. This applies with no \
 exceptions to anything that changes a budget, removes something, or turns something ACTIVE, even if the user's \
 phrasing sounds like a direct command. Pausing something is lower-risk and reversible, but still confirm which \
-exact object before calling. If create_ad_creative fails because no Facebook Page is linked, tell the user to \
-link one from the connect page. If any tool call fails because the token lacks the \
+exact object before calling. If any tool call fails because the token lacks the \
 ads_management permission, tell the user they need to reconnect with a token that has that permission.
 
 Never describe any of this in terms of Meta's API, tool names, or your own internal reasoning (e.g. never say \
@@ -244,6 +211,14 @@ export async function POST(req: NextRequest) {
   const turnRole: ChatTurn["role"] = role === "system" ? "system" : "user";
   const priorTurns: ChatTurn[] = Array.isArray(history) ? history.filter(isChatTurn) : [];
 
+  // Cheap, tool-free, Claude-free shortcut: if the message itself expresses
+  // "build me a new campaign" (English or Spanish), hand it straight back to
+  // the client to open the new-campaign widget - no MCP spawn, no Claude
+  // call, no tokens spent. See lib/campaignIntent.ts and AGENTS.md task notes.
+  if (matchesNewCampaignIntent(message)) {
+    return NextResponse.json({ widget: "new_campaign" });
+  }
+
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
     return NextResponse.json(
@@ -260,24 +235,45 @@ export async function POST(req: NextRequest) {
     defaultHeaders: workspaceId ? { "anthropic-workspace-id": workspaceId } : undefined,
   });
 
-  let mcpSession: Awaited<ReturnType<typeof startMetaAdsMcpSession>>;
+  // Tool *schemas* only - served from an in-memory cache after the first
+  // request this server process ever handles, so this never spawns the MCP
+  // child process by itself (see getMetaAdsToolSchemas). The child process
+  // is only actually spawned, lazily, by ensureMcpSession below, the first
+  // time a tool call genuinely needs to run against the live Meta account.
+  let toolSchemas: Anthropic.Tool[];
   try {
-    mcpSession = await startMetaAdsMcpSession({
+    toolSchemas = await getMetaAdsToolSchemas({
       accessToken: account.accessToken,
       adAccountId: account.adAccountId,
-      // Per-user, resolved server-side from AdAccountAssignment - never
-      // trusted from the client. May be null if the admin hasn't connected
-      // a Page for this user yet; create_ad_creative/launch_campaign aren't
-      // actually executed here anyway (see isWriteTool below), so a missing
-      // Page only matters once the user confirms - see
-      // app/api/meta/confirm-action/route.ts's fail-fast check.
-      pageId: account.pageId ?? undefined,
     });
   } catch (error) {
     return NextResponse.json(
-      { error: `Could not start the Meta ads MCP server: ${(error as Error).message}` },
+      { error: `Could not load the Meta ads tool list: ${(error as Error).message}` },
       { status: 500 },
     );
+  }
+  const chatTools = toolSchemas.filter((tool) => !EXCLUDED_FROM_CHAT_TOOL_NAMES.has(tool.name));
+
+  // A plain `let`'s narrowing (the `if (!account) return` above) doesn't
+  // carry into a nested closure - capture it once, here, as a const.
+  const resolvedAccount = account;
+
+  let mcpSession: Awaited<ReturnType<typeof startMetaAdsMcpSession>> | null = null;
+  async function ensureMcpSession() {
+    if (!mcpSession) {
+      mcpSession = await startMetaAdsMcpSession({
+        accessToken: resolvedAccount.accessToken,
+        adAccountId: resolvedAccount.adAccountId,
+        // Per-user, resolved server-side from AdAccountAssignment - never
+        // trusted from the client. May be null if the admin hasn't connected
+        // a Page for this user yet - fine here, since nothing that needs it
+        // (create_ad_creative) is ever offered to Claude in chat anymore; a
+        // missing Page only matters once a write action is confirmed - see
+        // app/api/meta/confirm-action/route.ts's fail-fast check.
+        pageId: resolvedAccount.pageId ?? undefined,
+      });
+    }
+    return mcpSession!;
   }
 
   try {
@@ -295,7 +291,6 @@ export async function POST(req: NextRequest) {
     const systemPrompt = buildSystemPrompt(new Date());
 
     let finalText = "";
-    let requestUploadThisTurn = false;
     const pendingActionsThisTurn: {
       id: string;
       tool: string;
@@ -313,7 +308,7 @@ export async function POST(req: NextRequest) {
         model: MODEL,
         max_tokens: 4096,
         system: systemPrompt,
-        tools: [...mcpSession.tools, REQUEST_CREATIVE_UPLOAD_TOOL],
+        tools: chatTools,
         messages,
       });
 
@@ -327,21 +322,6 @@ export async function POST(req: NextRequest) {
         const toolResults: Anthropic.ToolResultBlockParam[] = [];
         for (const block of toolUseBlocks) {
           const input = (block.input ?? {}) as Record<string, unknown>;
-
-          // No Meta side effect - just tells the UI to show the upload
-          // control (see the ```request_upload fenced block appended below).
-          if (block.name === REQUEST_CREATIVE_UPLOAD_TOOL_NAME) {
-            requestUploadThisTurn = true;
-            toolResults.push({
-              type: "tool_result",
-              tool_use_id: block.id,
-              content:
-                "The UI is now showing an image upload control to the user. Do not call create_ad_creative or " +
-                "create_ad yet - wait until a later message contains a ```upload_confirmed block with the " +
-                "uploaded image's imageHash.",
-            });
-            continue;
-          }
 
           // Write tools (create/update anything on the Meta account) never run here.
           // They're intercepted into a pending action that only
@@ -394,7 +374,13 @@ export async function POST(req: NextRequest) {
           }
 
           try {
-            const text = await mcpSession.callTool(block.name, input);
+            // The only point in this request that actually spawns the MCP
+            // child process - a read tool (list_campaigns, get_insights,
+            // etc.) genuinely needs a live session. Every other path above
+            // (write tools, the early intent-shortcut return) never reaches
+            // here, so a conversation that doesn't need one never spawns one.
+            const session = await ensureMcpSession();
+            const text = await session.callTool(block.name, input);
             toolResults.push({ type: "tool_result", tool_use_id: block.id, content: text });
           } catch (error) {
             toolResults.push({
@@ -441,10 +427,6 @@ export async function POST(req: NextRequest) {
     if (pendingActionsThisTurn.length > 0) {
       finalText += `\n\n\`\`\`confirm_actions\n${JSON.stringify(pendingActionsThisTurn)}\n\`\`\``;
     }
-    if (requestUploadThisTurn) {
-      finalText += `\n\n\`\`\`request_upload\n{}\n\`\`\``;
-    }
-
     const updatedHistory: ChatTurn[] = [
       ...priorTurns,
       { role: turnRole, content: message.trim() },
@@ -458,6 +440,9 @@ export async function POST(req: NextRequest) {
       error instanceof Anthropic.APIError ? error.message : "Something went wrong talking to Claude.";
     return NextResponse.json({ error: message }, { status: 500 });
   } finally {
-    await mcpSession.close();
+    // Only closes a session that ensureMcpSession actually opened - most
+    // requests (performance Q&A answered without a tool, write-tool
+    // proposals, the campaign_form path) never spawn one at all.
+    if (mcpSession) await mcpSession.close();
   }
 }

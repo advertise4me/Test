@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Paperclip, Send } from "lucide-react";
+import { Paperclip, Plus, Send } from "lucide-react";
 import { parseAssistantContent, parseUploadConfirmedBlock } from "@/lib/parseAssistantContent";
 import { AUTO_SUMMARY_PROMPT } from "@/lib/autoSummary";
 import { dashboardIconStrokeWidth, dashboardType } from "@/lib/theme/dashboard";
@@ -12,6 +12,7 @@ import LoadingIndicator from "@/components/LoadingIndicator";
 import ConfirmActionCard, { type ActionResolution } from "@/components/ConfirmActionCard";
 import CreativeUploadCard, { type UploadResolution } from "@/components/CreativeUploadCard";
 import NoAccountAssignedCard from "@/components/dashboard/NoAccountAssignedCard";
+import CampaignWidget from "@/components/CampaignWidget";
 
 interface ChatTurn {
   // "system" turns are client-generated follow-ups (e.g. confirming a
@@ -61,6 +62,13 @@ function ChatPageInner() {
   // image_hash -> a blob: URL for this browser session, so any ConfirmActionCard
   // or ```upload_confirmed marker referencing that hash can show a thumbnail.
   const [imageHashPreviews, setImageHashPreviews] = useState<Record<string, string>>({});
+  // True while the inline new-campaign widget placeholder is shown - either
+  // from the header button (no /api/chat call at all) or because the
+  // server's keyword intent-shortcut returned { widget: "new_campaign" }
+  // for a typed message (see app/api/chat/route.ts). Kept outside `history`
+  // on purpose: it never round-trips through the server and never reaches
+  // Claude as conversation content.
+  const [widgetOpen, setWidgetOpen] = useState(false);
   const autoOpeningTriggeredRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -97,7 +105,7 @@ function ChatPageInner() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [history, sending, uploading]);
+  }, [history, sending, uploading, widgetOpen]);
 
   async function sendMessage(messageOverride?: string, roleOverride: "user" | "system" = "user") {
     const message = (messageOverride ?? input).trim();
@@ -122,6 +130,13 @@ function ChatPageInner() {
       if (!res.ok) {
         setError(data.error || "Something went wrong.");
         setHistory((prev) => prev.slice(0, -1));
+        return;
+      }
+      if (data.widget === "new_campaign") {
+        // The keyword intent-shortcut fired server-side - no MCP spawn, no
+        // Claude call happened. Keep the just-sent user bubble and open the
+        // same inline widget placeholder the header button opens.
+        setWidgetOpen(true);
         return;
       }
       setHistory(data.history as ChatTurn[]);
@@ -244,6 +259,15 @@ function ChatPageInner() {
             {status.accountName ?? status.adAccountId}
           </p>
         </div>
+        <button
+          type="button"
+          onClick={() => setWidgetOpen(true)}
+          className="flex shrink-0 items-center gap-1 rounded-[var(--db-radius-pill)] px-3 py-1.5 text-xs font-medium text-white"
+          style={{ background: "var(--db-accent)" }}
+        >
+          <Plus size={14} strokeWidth={dashboardIconStrokeWidth} />
+          New campaign
+        </button>
       </header>
 
       <div className="flex-1 space-y-4 px-[var(--db-gutter)] py-4">
@@ -383,6 +407,7 @@ function ChatPageInner() {
             </div>
           </div>
         )}
+        {widgetOpen && <CampaignWidget onClose={() => setWidgetOpen(false)} />}
         <div ref={bottomRef} />
       </div>
 

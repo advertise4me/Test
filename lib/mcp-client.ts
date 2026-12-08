@@ -80,6 +80,44 @@ export async function startMetaAdsMcpSession(config: {
   };
 }
 
+// Tool schemas (name/description/input_schema) are static - hardcoded in
+// mcp-server/index.ts's server.registerTool calls - and don't depend on
+// which account's credentials are used to list them. Caching them for the
+// lifetime of this server process lets app/api/chat/route.ts pass Claude a
+// real tool list on every request without spawning the child process per
+// message; see getMetaAdsToolSchemas.
+let cachedToolSchemasPromise: Promise<Anthropic.Tool[]> | null = null;
+
+/**
+ * Returns the Meta ads MCP server's tool schemas, in the shape the
+ * Anthropic Messages API expects, without the caller having to keep a live
+ * session open. The very first call (per server process) spawns the child
+ * process once to list its tools, then closes it; every call after that is
+ * served from the in-memory cache - no further spawning. Actually calling a
+ * tool still goes through startMetaAdsMcpSession, spawning a real session
+ * with the caller's own account credentials, only when a tool is actually
+ * needed.
+ */
+export async function getMetaAdsToolSchemas(config: {
+  accessToken: string;
+  adAccountId: string;
+}): Promise<Anthropic.Tool[]> {
+  if (!cachedToolSchemasPromise) {
+    cachedToolSchemasPromise = startMetaAdsMcpSession(config)
+      .then(async (session) => {
+        const { tools } = session;
+        await session.close();
+        return tools;
+      })
+      .catch((error) => {
+        // Don't cache a failure - let the next request try spawning again.
+        cachedToolSchemasPromise = null;
+        throw error;
+      });
+  }
+  return cachedToolSchemasPromise;
+}
+
 /** A minimal, safe environment for the spawned MCP server child process. */
 function processEnvWhitelist(): Record<string, string> {
   const allowed = ["PATH", "HOME", "NODE_ENV", "META_GRAPH_API_VERSION"];
