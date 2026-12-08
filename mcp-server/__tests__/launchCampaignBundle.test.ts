@@ -1,6 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { launchCampaignBundle, type LaunchCampaignBundleInput } from "../meta-client";
 
+// Meta's current (ODAX) campaign-creation enum - see
+// https://developers.facebook.com/docs/marketing-api/campaign-structure.
+// Passing anything outside this set (e.g. a legacy pre-ODAX objective name)
+// gets rejected by Meta as "Invalid parameter".
+const VALID_ODAX_OBJECTIVES = [
+  "OUTCOME_APP_PROMOTION",
+  "OUTCOME_AWARENESS",
+  "OUTCOME_ENGAGEMENT",
+  "OUTCOME_LEADS",
+  "OUTCOME_SALES",
+  "OUTCOME_TRAFFIC",
+];
+
 // Exercises launch_campaign's sequencing (campaign -> ad set -> creative ->
 // ad) and, deliberately, its partial-failure reporting (point 3 of the Dec
 // 2026 bug fix) - without any real Meta credentials. Mocks only the actual
@@ -74,6 +87,35 @@ describe("launchCampaignBundle", () => {
     const adCall = fetchMock.mock.calls.find(([url]) => (url as string).includes("/ads") && !(url as string).includes("adsets"));
     expect(adCall?.[1]?.body).toContain("adset_id=adset_1");
     expect(decodeURIComponent(String(adCall?.[1]?.body))).toContain("creative_1");
+  });
+
+  it("always sends special_ad_categories and a valid ODAX objective on the campaign-creation call", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
+      if (url.includes("/adsets")) return jsonResponse({ id: "adset_1" });
+      if (url.includes("/adcreatives")) return jsonResponse({ id: "creative_1" });
+      if (url.includes("/ads")) return jsonResponse({ id: "ad_1" });
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    // Deliberately omit specialAdCategories, as the model does for an
+    // un-regulated vertical (e.g. a book launch) - this must still reach
+    // Meta as an explicit empty array, never be left out of the body.
+    await launchCampaignBundle(config, baseInput({ campaign: { name: "God and the Executive", objective: "OUTCOME_TRAFFIC" } }));
+
+    const campaignCall = fetchMock.mock.calls.find(([url]) => (url as string).includes("/campaigns"));
+    expect(campaignCall).toBeDefined();
+    const params = new URLSearchParams(String(campaignCall?.[1]?.body));
+
+    expect(params.has("special_ad_categories")).toBe(true);
+    expect(JSON.parse(params.get("special_ad_categories") as string)).toEqual([]);
+
+    const objective = params.get("objective");
+    expect(objective).not.toBeNull();
+    expect(VALID_ODAX_OBJECTIVES).toContain(objective);
+
+    expect(params.get("status")).toBe("PAUSED");
+    expect(params.get("name")).toBe("God and the Executive");
   });
 
   it("deliberately fails ad set creation and reports a partial failure that keeps the created campaign id", async () => {

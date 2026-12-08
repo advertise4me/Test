@@ -16,10 +16,34 @@ export class MetaApiError extends Error {
     message: string,
     public readonly code?: number,
     public readonly type?: string,
+    public readonly errorSubcode?: number,
+    public readonly fbtraceId?: string,
   ) {
     super(message);
     this.name = "MetaApiError";
   }
+}
+
+/**
+ * The plain-language rule only applies to what the end user sees - it never
+ * applies to server logs. Every Meta Graph API error that reaches this
+ * function is logged here, in full, exactly once, right where it's parsed -
+ * so a vague user-facing "Invalid parameter" is always diagnosable from logs
+ * (code, error_subcode, error_user_msg, fbtrace_id) without the user having
+ * to screenshot anything and the caller having to guess.
+ */
+function logRawMetaError(path: string, status: number, err: Record<string, unknown> | undefined): void {
+  console.error("Meta Graph API error", {
+    path,
+    status,
+    code: err?.code,
+    error_subcode: err?.error_subcode,
+    type: err?.type,
+    message: err?.message,
+    error_user_msg: err?.error_user_msg,
+    error_user_title: err?.error_user_title,
+    fbtrace_id: err?.fbtrace_id,
+  });
 }
 
 /** Accepts either "123456789" or "act_123456789" and returns the "act_"-prefixed form the Graph API expects. */
@@ -44,10 +68,13 @@ async function graphGet<T>(
 
   if (!res.ok || body?.error) {
     const err = body?.error;
+    logRawMetaError(path, res.status, err);
     throw new MetaApiError(
       err?.message || `Meta Graph API request failed with status ${res.status}`,
       err?.code,
       err?.type,
+      err?.error_subcode,
+      err?.fbtrace_id,
     );
   }
 
@@ -74,10 +101,13 @@ async function graphPost<T>(
 
   if (!res.ok || responseBody?.error) {
     const err = responseBody?.error;
+    logRawMetaError(path, res.status, err);
     throw new MetaApiError(
       err?.message || `Meta Graph API request failed with status ${res.status}`,
       err?.code,
       err?.type,
+      err?.error_subcode,
+      err?.fbtrace_id,
     );
   }
 
@@ -102,10 +132,13 @@ async function graphPostMultipart<T>(
 
   if (!res.ok || responseBody?.error) {
     const err = responseBody?.error;
+    logRawMetaError(path, res.status, err);
     throw new MetaApiError(
       err?.message || `Meta Graph API request failed with status ${res.status}`,
       err?.code,
       err?.type,
+      err?.error_subcode,
+      err?.fbtrace_id,
     );
   }
 
