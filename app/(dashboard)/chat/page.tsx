@@ -145,6 +145,7 @@ function ChatPageInner() {
 
     setUploading(true);
     setError(null);
+    let confirmationMessage: string | undefined;
     try {
       const formData = new FormData();
       formData.append("file", file);
@@ -156,17 +157,23 @@ function ChatPageInner() {
       }
       const kindLabel = data.kind === "video" ? "video" : "image";
       const refLabel = data.kind === "video" ? "video_id" : "image_hash";
-      setHistory((prev) => [
-        ...prev,
-        {
-          role: "user",
-          content: `Uploaded a ${kindLabel} file "${data.filename}". Meta ${refLabel} reference: ${data.ref}`,
-        },
-      ]);
+      confirmationMessage = `Uploaded a ${kindLabel} file "${data.filename}". Meta ${refLabel} reference: ${data.ref}`;
     } catch {
       setError("Network error - please try again.");
     } finally {
       setUploading(false);
+    }
+
+    // Send the confirmation through the same sendMessage() entry point a
+    // normal typed message uses, so the assistant actually gets a turn and
+    // responds right away - previously this only pushed the confirmation
+    // into `history` and the model never saw it until the user's next real
+    // send. Fired after the `finally` above (not awaited inside the upload's
+    // own try/catch) so the "Uploading…" bubble clears before the
+    // thinking indicator for this turn appears, instead of both showing at
+    // once.
+    if (confirmationMessage) {
+      await sendMessage(confirmationMessage, "user");
     }
   }
 
