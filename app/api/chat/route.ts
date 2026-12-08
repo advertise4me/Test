@@ -265,11 +265,13 @@ export async function POST(req: NextRequest) {
     mcpSession = await startMetaAdsMcpSession({
       accessToken: account.accessToken,
       adAccountId: account.adAccountId,
-      // Not resolved yet under the shared-token model (AdAccountAssignment
-      // doesn't carry a Facebook Page) - create_ad_creative will report "no
-      // Page linked" until a later phase adds Page resolution. Known
-      // simplification, see the Phase A report.
-      pageId: undefined,
+      // Per-user, resolved server-side from AdAccountAssignment - never
+      // trusted from the client. May be null if the admin hasn't connected
+      // a Page for this user yet; create_ad_creative/launch_campaign aren't
+      // actually executed here anyway (see isWriteTool below), so a missing
+      // Page only matters once the user confirms - see
+      // app/api/meta/confirm-action/route.ts's fail-fast check.
+      pageId: account.pageId ?? undefined,
     });
   } catch (error) {
     return NextResponse.json(

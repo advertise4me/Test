@@ -11,6 +11,7 @@ import {
   supersedePendingActionsForUser,
 } from "@/lib/pendingActions";
 import { WRITE_TOOL_NAMES, enforceExecutionInvariants, type SpendDetails } from "@/lib/metaWriteGate";
+import { checkPageAssignment } from "@/lib/pageAssignmentGate";
 import { getCurrentTermsVersion } from "@/lib/legal";
 import type { LaunchCampaignBundleResult, LaunchStep } from "@/mcp-server/meta-client";
 
@@ -202,14 +203,20 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Fail fast, before ever reaching Meta - see lib/pageAssignmentGate.ts.
+  const pageCheck = checkPageAssignment(action.tool, account.pageId);
+  if (!pageCheck.ok) {
+    return NextResponse.json({ error: pageCheck.error }, { status: 403 });
+  }
+
   let mcpSession: Awaited<ReturnType<typeof startMetaAdsMcpSession>>;
   try {
     mcpSession = await startMetaAdsMcpSession({
       accessToken: account.accessToken,
       adAccountId: account.adAccountId,
-      // See the matching note in app/api/chat/route.ts - Page resolution
-      // isn't wired up yet under the shared-token model.
-      pageId: undefined,
+      // Per-user, resolved server-side from AdAccountAssignment - never
+      // trusted from the client (same pattern as adAccountId above).
+      pageId: account.pageId ?? undefined,
     });
   } catch (error) {
     return NextResponse.json(

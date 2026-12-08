@@ -26,7 +26,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
-  const { adAccountId, adAccountName, userEmail } = (body ?? {}) as Record<string, unknown>;
+  const { adAccountId, adAccountName, userEmail, pageId, pageName } = (body ?? {}) as Record<string, unknown>;
 
   if (typeof adAccountId !== "string" || adAccountId.trim().length === 0) {
     return NextResponse.json({ error: "adAccountId is required." }, { status: 400 });
@@ -34,9 +34,19 @@ export async function POST(req: NextRequest) {
   if (userEmail !== null && typeof userEmail !== "string") {
     return NextResponse.json({ error: "userEmail must be a string or null to unassign." }, { status: 400 });
   }
+  if (pageId !== undefined && pageId !== null && typeof pageId !== "string") {
+    return NextResponse.json({ error: "pageId must be a string or null." }, { status: 400 });
+  }
 
   const normalizedAccountId = normalizeAdAccountId(adAccountId);
   const cachedName = typeof adAccountName === "string" && adAccountName.trim().length > 0 ? adAccountName.trim() : null;
+  // Both optional - undefined means "leave the existing Page assignment
+  // alone" (e.g. just reassigning the ad account to a different user),
+  // while an explicit null clears it. Same cached-value convention as
+  // adAccountName above.
+  const cachedPageId = typeof pageId === "string" && pageId.trim().length > 0 ? pageId.trim() : pageId === null ? null : undefined;
+  const cachedPageName =
+    typeof pageName === "string" && pageName.trim().length > 0 ? pageName.trim() : cachedPageId === null ? null : undefined;
 
   if (userEmail === null) {
     const existing = await prisma.adAccountAssignment.findUnique({ where: { adAccountId: normalizedAccountId } });
@@ -61,11 +71,15 @@ export async function POST(req: NextRequest) {
     create: {
       adAccountId: normalizedAccountId,
       adAccountName: cachedName,
+      pageId: cachedPageId ?? null,
+      pageName: cachedPageName ?? null,
       userId: targetUser.id,
       assignedBy: adminUserId,
     },
     update: {
       adAccountName: cachedName ?? undefined,
+      pageId: cachedPageId,
+      pageName: cachedPageName,
       userId: targetUser.id,
       assignedBy: adminUserId,
       assignedAt: new Date(),

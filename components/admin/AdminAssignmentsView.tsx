@@ -4,11 +4,13 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { ChevronLeft } from "lucide-react";
 import { dashboardIconStrokeWidth, dashboardType } from "@/lib/theme/dashboard";
-import type { AdminAdAccountRow } from "@/lib/adminTypes";
+import type { AdminAdAccountRow, AdminAdAccountsResponse, AdminPageOption } from "@/lib/adminTypes";
 import AdminAccountRow from "./AdminAccountRow";
 
 export default function AdminAssignmentsView() {
   const [accounts, setAccounts] = useState<AdminAdAccountRow[] | null>(null);
+  const [pages, setPages] = useState<AdminPageOption[]>([]);
+  const [pagesError, setPagesError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const loading = accounts === null && error === null;
 
@@ -17,10 +19,12 @@ export default function AdminAssignmentsView() {
       .then(async (res) => {
         const body = await res.json();
         if (!res.ok) throw new Error(body.error || "Could not load ad accounts.");
-        return body.accounts as AdminAdAccountRow[];
+        return body as AdminAdAccountsResponse;
       })
       .then((data) => {
-        setAccounts(data);
+        setAccounts(data.accounts);
+        setPages(data.pages ?? []);
+        setPagesError(data.pagesError ?? null);
         setError(null);
       })
       .catch((err: Error) => setError(err.message));
@@ -76,7 +80,13 @@ export default function AdminAssignmentsView() {
         {!loading && !error && accounts && accounts.length > 0 && (
           <div className="space-y-3">
             {accounts.map((account) => (
-              <AdminAccountRow key={account.adAccountId} account={account} onChanged={load} />
+              <AdminAccountRow
+                key={account.adAccountId}
+                account={account}
+                pages={pages}
+                pagesError={pagesError}
+                onChanged={load}
+              />
             ))}
           </div>
         )}

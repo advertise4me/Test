@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { AdminAccessError, requireAdminUserId } from "@/lib/admin";
 import { getMetaSystemUserToken } from "@/lib/adAccountAccess";
-import { MetaApiError, listAdAccountsForToken, normalizeAdAccountId } from "@/mcp-server/meta-client";
+import { MetaApiError, listAdAccountsForToken, listPages, normalizeAdAccountId } from "@/mcp-server/meta-client";
 import type { AdminAdAccountsResponse } from "@/lib/adminTypes";
 
 // Lists every ad account the shared Meta System User token can see
@@ -22,8 +22,9 @@ export async function GET() {
   }
 
   let metaAccounts: Array<{ id: string; name: string | null; account_status: number; currency: string | null }>;
+  let token: string;
   try {
-    const token = getMetaSystemUserToken();
+    token = getMetaSystemUserToken();
     const result = await listAdAccountsForToken(token);
     metaAccounts = result.data;
   } catch (error) {
@@ -32,6 +33,18 @@ export async function GET() {
         ? `Meta API error: ${error.message}`
         : (error as Error).message;
     return NextResponse.json({ error: message }, { status: 502 });
+  }
+
+  // Kept separate from the ad-accounts call above (different Graph API
+  // permission, pages_show_list) so a Pages-only failure doesn't block the
+  // admin page from showing/assigning ad accounts at all.
+  let pages: AdminAdAccountsResponse["pages"] = [];
+  let pagesError: string | null = null;
+  try {
+    const result = await listPages({ accessToken: token });
+    pages = result.data;
+  } catch (error) {
+    pagesError = error instanceof MetaApiError ? `Meta API error: ${error.message}` : (error as Error).message;
   }
 
   const assignments = await prisma.adAccountAssignment.findMany({
@@ -49,8 +62,10 @@ export async function GET() {
       currency: acc.currency ?? null,
       assignedToEmail: assignment?.user?.email ?? null,
       assignedAt: assignment?.assignedAt?.toISOString() ?? null,
+      pageId: assignment?.pageId ?? null,
+      pageName: assignment?.pageName ?? null,
     };
   });
 
-  return NextResponse.json({ accounts } satisfies AdminAdAccountsResponse);
+  return NextResponse.json({ accounts, pages, pagesError } satisfies AdminAdAccountsResponse);
 }

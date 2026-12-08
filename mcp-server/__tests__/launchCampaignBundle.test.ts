@@ -239,6 +239,28 @@ describe("launchCampaignBundle", () => {
     expect(result.error).toBe("Invalid OAuth access token.");
   });
 
+  // Per-client Facebook Page assignment: the admin-assigned pageId (resolved
+  // server-side from AdAccountAssignment, never trusted from the client -
+  // see lib/adAccountAccess.ts) must reach Meta as object_story_spec.page_id
+  // on the creative-creation call.
+  it("includes the resolved page_id in the creative's object_story_spec when a Page is assigned", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
+      if (url.includes("/adsets")) return jsonResponse({ id: "adset_1" });
+      if (url.includes("/adcreatives")) return jsonResponse({ id: "creative_1" });
+      if (url.includes("/ads")) return jsonResponse({ id: "ad_1" });
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    await launchCampaignBundle(config, baseInput({ pageId: "page_42" }));
+
+    const creativeCall = fetchMock.mock.calls.find(([url]) => (url as string).includes("/adcreatives"));
+    expect(creativeCall).toBeDefined();
+    const params = new URLSearchParams(String(creativeCall?.[1]?.body));
+    const objectStorySpec = JSON.parse(params.get("object_story_spec") as string);
+    expect(objectStorySpec.page_id).toBe("page_42");
+  });
+
   it("fails the creative step in plain language when no Facebook Page is linked", async () => {
     fetchMock.mockImplementation(async (url: string) => {
       if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });

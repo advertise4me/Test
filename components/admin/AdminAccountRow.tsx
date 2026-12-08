@@ -2,25 +2,44 @@
 
 import { useEffect, useState } from "react";
 import { formatAdAccountStatus } from "@/lib/adAccountStatus";
-import type { AdminAdAccountRow as AdminAdAccountRowType, AdminUserSearchResult } from "@/lib/adminTypes";
+import type {
+  AdminAdAccountRow as AdminAdAccountRowType,
+  AdminPageOption,
+  AdminUserSearchResult,
+} from "@/lib/adminTypes";
 import { inputClassName, inputStyle } from "@/components/dashboard/settings/Field";
 
 const SEARCH_DEBOUNCE_MS = 250;
+/** Sentinel option value for "don't assign a Page" in the <select> below - "" would collide with a real empty value. */
+const NO_PAGE_VALUE = "__none__";
 
 export default function AdminAccountRow({
   account,
+  pages,
+  pagesError,
   onChanged,
 }: {
   account: AdminAdAccountRowType;
+  pages: AdminPageOption[];
+  pagesError: string | null;
   onChanged: () => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [email, setEmail] = useState("");
+  const [pageId, setPageId] = useState(NO_PAGE_VALUE);
   const [suggestions, setSuggestions] = useState<AdminUserSearchResult[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [rowError, setRowError] = useState<string | null>(null);
 
   const trimmedEmail = email.trim();
+
+  function startEditing() {
+    // Pre-fill from the current assignment so reassigning to the same user,
+    // or just changing/adding the Page, doesn't require retyping the email.
+    setEmail(account.assignedToEmail ?? "");
+    setPageId(account.pageId ?? NO_PAGE_VALUE);
+    setEditing(true);
+  }
 
   useEffect(() => {
     if (!editing || trimmedEmail.length < 2) return;
@@ -36,16 +55,24 @@ export default function AdminAccountRow({
   async function submitAssignment(userEmail: string | null) {
     setSubmitting(true);
     setRowError(null);
+    const selectedPage = pageId === NO_PAGE_VALUE ? null : pages.find((p) => p.id === pageId) ?? null;
     try {
       const res = await fetch("/api/admin/ad-accounts/assignment", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ adAccountId: account.adAccountId, adAccountName: account.name, userEmail }),
+        body: JSON.stringify({
+          adAccountId: account.adAccountId,
+          adAccountName: account.name,
+          userEmail,
+          pageId: selectedPage?.id ?? null,
+          pageName: selectedPage?.name ?? null,
+        }),
       });
       const body = await res.json();
       if (!res.ok) throw new Error(body.error || "Could not save that assignment.");
       setEditing(false);
       setEmail("");
+      setPageId(NO_PAGE_VALUE);
       setSuggestions([]);
       onChanged();
     } catch (err) {
@@ -66,6 +93,9 @@ export default function AdminAccountRow({
             {account.adAccountId} · {formatAdAccountStatus(account.accountStatus)}
             {account.currency ? ` · ${account.currency}` : ""}
           </p>
+          <p className="truncate text-[12px]" style={{ color: "var(--db-text-secondary)" }}>
+            Page: {account.pageName ?? account.pageId ?? "Not connected yet"}
+          </p>
         </div>
 
         {!editing && (
@@ -82,7 +112,7 @@ export default function AdminAccountRow({
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => setEditing(true)}
+                onClick={startEditing}
                 className="text-[12px] font-medium underline-offset-2 hover:underline"
                 style={{ color: "var(--db-accent)" }}
               >
@@ -131,6 +161,7 @@ export default function AdminAccountRow({
               onClick={() => {
                 setEditing(false);
                 setEmail("");
+                setPageId(NO_PAGE_VALUE);
                 setRowError(null);
               }}
               className="shrink-0 rounded-[var(--db-radius-pill)] px-3 py-2.5 text-[14px]"
@@ -138,6 +169,35 @@ export default function AdminAccountRow({
             >
               Cancel
             </button>
+          </div>
+
+          <div className="mt-2">
+            <label className="mb-1 block text-[12px]" style={{ color: "var(--db-text-secondary)" }}>
+              Facebook Page
+            </label>
+            {pagesError ? (
+              <p className="text-[12px]" style={{ color: "var(--db-danger-text)" }}>
+                Could not load Facebook Pages: {pagesError}
+              </p>
+            ) : pages.length === 0 ? (
+              <p className="text-[12px]" style={{ color: "var(--db-text-secondary)" }}>
+                No Facebook Pages are visible to the Meta System User token yet.
+              </p>
+            ) : (
+              <select
+                value={pageId}
+                onChange={(e) => setPageId(e.target.value)}
+                className={inputClassName}
+                style={inputStyle}
+              >
+                <option value={NO_PAGE_VALUE}>No Page assigned</option>
+                {pages.map((page) => (
+                  <option key={page.id} value={page.id}>
+                    {page.name} ({page.id})
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           {trimmedEmail.length >= 2 && suggestions.length > 0 && (

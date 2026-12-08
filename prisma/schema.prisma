@@ -91,10 +91,20 @@ model PasswordResetToken {
 // uses the single process.env.META_SYSTEM_USER_TOKEN (see
 // lib/adAccountAccess.ts). This is the Phase A replacement for the old
 // per-user MetaConnection flow below, which is left in place but orphaned.
+//
+// pageId/pageName: the client's Facebook Page, same System User token,
+// listed from GET /me/accounts the same way adAccountId is listed from
+// GET /me/adaccounts. Kept on this same row (not a separate table) because
+// a client's ad account and their Page are assigned together as one
+// logical connection. Both nullable - existing rows predate Page assignment,
+// and creating an ad without one now fails fast instead of reaching Meta
+// (see lib/adAccountAccess.ts's resolveUserAdAccount).
 model AdAccountAssignment {
   id            String    @id @default(cuid())
   adAccountId   String    @unique
   adAccountName String?
+  pageId        String?
+  pageName      String?
   userId        String?
   user          User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
   assignedAt    DateTime  @default(now())

@@ -29,6 +29,9 @@ export interface AdAccountAssignmentInfo {
   /** Normalized to the "act_..." form the Graph API expects. */
   adAccountId: string;
   adAccountName: string | null;
+  /** The client's Facebook Page, if the admin has assigned one yet - see AdAccountAssignment. */
+  pageId: string | null;
+  pageName: string | null;
   assignedAt: Date;
 }
 
@@ -54,6 +57,8 @@ export async function getUserAdAccountAssignment(userId: string): Promise<AdAcco
   return {
     adAccountId: normalizeAdAccountId(assignment.adAccountId),
     adAccountName: assignment.adAccountName,
+    pageId: assignment.pageId,
+    pageName: assignment.pageName,
     assignedAt: assignment.assignedAt,
   };
 }
@@ -61,6 +66,9 @@ export async function getUserAdAccountAssignment(userId: string): Promise<AdAcco
 export interface ResolvedAdAccount {
   adAccountId: string;
   adAccountName: string | null;
+  /** The client's Facebook Page, if the admin has assigned one yet. Required to create an ad/creative. */
+  pageId: string | null;
+  pageName: string | null;
   accessToken: string;
 }
 
@@ -77,6 +85,8 @@ export async function resolveUserAdAccount(userId: string): Promise<ResolvedAdAc
   return {
     adAccountId: assignment.adAccountId,
     adAccountName: assignment.adAccountName,
+    pageId: assignment.pageId,
+    pageName: assignment.pageName,
     accessToken: getMetaSystemUserToken(),
   };
 }
