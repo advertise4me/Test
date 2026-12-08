@@ -137,6 +137,30 @@ describe("launchCampaignBundle", () => {
     expect(params.get("is_adset_budget_sharing_enabled")).toBe("false");
   });
 
+  // Dec 2026 bug fix: this app has no user-facing concept of "bid strategy", so
+  // createAdSet must always send Meta's plain automatic bidding strategy
+  // (LOWEST_COST_WITHOUT_CAP), which needs no bid_amount/bid_constraints -
+  // never a bid_strategy that requires one without providing it (Meta rejects
+  // that with error_subcode 2490487, "Bid Amount Or Bid Constraints Required
+  // For Bid Strategy").
+  it("sends the no-cap automatic bid strategy on the ad-set-creation call, with no bid_amount/bid_constraints", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
+      if (url.includes("/adsets")) return jsonResponse({ id: "adset_1" });
+      if (url.includes("/adcreatives")) return jsonResponse({ id: "creative_1" });
+      if (url.includes("/ads")) return jsonResponse({ id: "ad_1" });
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    await launchCampaignBundle(config, baseInput());
+
+    const adSetCall = fetchMock.mock.calls.find(([url]) => (url as string).includes("/adsets"));
+    const params = new URLSearchParams(String(adSetCall?.[1]?.body));
+    expect(params.get("bid_strategy")).toBe("LOWEST_COST_WITHOUT_CAP");
+    expect(params.has("bid_amount")).toBe(false);
+    expect(params.has("bid_constraints")).toBe(false);
+  });
+
   it("deliberately fails ad set creation and reports a partial failure that keeps the created campaign id", async () => {
     fetchMock.mockImplementation(async (url: string) => {
       if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });

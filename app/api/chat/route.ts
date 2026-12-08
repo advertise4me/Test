@@ -113,6 +113,12 @@ the image itself (e.g. wrong dimensions for the placement, an unsupported format
 explain the problem in plain language - never paste the raw API error - and invite the user to upload a \
 different image via request_creative_upload rather than ending the conversation.
 
+If you already have an imageHash from an earlier \`\`\`upload_confirmed block in this same conversation (e.g. \
+retrying a launch after an earlier step failed, or building a second ad with the same image) and the user hasn't \
+asked for a different image, you may reuse that imageHash directly without calling request_creative_upload again \
+- but say so plainly first, e.g. "Using the cover image you already uploaded," so reusing it is never a silent \
+assumption.
+
 The same confirm-before-calling rule applies to create_campaign, create_ad_set, create_ad, create_ad_creative \
 (when used to edit something that already exists, per above), update_campaign, update_ad_set, \
 update_ad_status, migrate_campaign_budget_to_ad_sets, and delete_or_archive_object: before calling any of them, \

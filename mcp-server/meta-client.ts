@@ -543,6 +543,13 @@ export async function createAdSet(config: MetaClientConfig, input: CreateAdSetIn
     daily_budget: input.dailyBudget !== undefined ? String(input.dailyBudget) : undefined,
     lifetime_budget: input.lifetimeBudget !== undefined ? String(input.lifetimeBudget) : undefined,
     end_time: input.endTime,
+    // This app has no user-facing concept of "bid strategy" - bidding complexity never
+    // surfaces to the user, so we always use Meta's plain automatic bidding (highest
+    // volume, no cap). Leaving bid_strategy unset lets it fall back to whatever bid
+    // strategy is configured as the ad account's default, which can require a
+    // bid_amount/bid_constraints we never collect (error_subcode 2490487). Setting it
+    // explicitly avoids that regardless of the account's default.
+    bid_strategy: "LOWEST_COST_WITHOUT_CAP",
   });
 }
 
