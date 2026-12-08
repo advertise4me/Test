@@ -28,12 +28,25 @@ export default function ConfirmActionCard({
   resolution,
   onResolve,
   previewUrl,
+  superseded = false,
 }: {
   action: ConfirmAction;
   resolution?: ActionResolution;
   onResolve: (id: string, resolution: ActionResolution) => void;
   /** A thumbnail for action.imageHash, if the uploaded image is still available in this browser session. */
   previewUrl?: string;
+  /**
+   * True when a newer review card has since replaced this one (the
+   * conversation moved on and proposed something else before this card was
+   * confirmed or cancelled) - see app/(dashboard)/chat/page.tsx, which is the
+   * only caller that sets this. The matching pending action was already
+   * discarded server-side (lib/pendingActions.ts's
+   * supersedePendingActionsForUser), so Confirm/Cancel would just fail with
+   * "expired or already handled" - showing that error only after a click
+   * would be confusing, so a superseded, still-unresolved card renders as
+   * plainly replaced instead of as a live form.
+   */
+  superseded?: boolean;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
   // Which pending-action id the next request targets - starts as this
@@ -143,6 +156,24 @@ export default function ConfirmActionCard({
         style={{ background: "var(--db-danger-bg)", color: "var(--db-danger-text)" }}
       >
         ⚠️ {resolution.detail}
+      </div>
+    );
+  }
+
+  // Never confirmed or cancelled here, but the conversation has since moved
+  // on to a newer proposal - show that plainly instead of a form whose
+  // buttons would just fail server-side.
+  if (superseded) {
+    return (
+      <div
+        className="mt-2 rounded-[var(--db-radius-card)] p-4 text-sm"
+        style={{
+          background: "var(--db-surface-2)",
+          border: "var(--db-border-width) dashed var(--db-border)",
+          color: "var(--db-text-secondary)",
+        }}
+      >
+        Replaced by a newer request further down - this one is no longer valid to approve.
       </div>
     );
   }

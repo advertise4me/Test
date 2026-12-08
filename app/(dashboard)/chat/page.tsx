@@ -197,6 +197,19 @@ function ChatPageInner() {
   const lastTurn = history[history.length - 1];
   const lastParsed = lastTurn?.role === "assistant" ? parseAssistantContent(lastTurn.content) : undefined;
   const hasUnresolvedAction = (lastParsed?.confirmActions ?? []).some((a) => !actionResolutions[a.id]);
+
+  // The index of the most recent assistant turn that proposed any review
+  // card. The server discards an older turn's pending action(s) the moment a
+  // newer one is proposed (see app/api/chat/route.ts's
+  // supersedePendingActionsForUser) - any earlier turn's still-unresolved
+  // card is therefore stale and must render as superseded, not as a live,
+  // clickable form that would just fail with "expired or already handled".
+  let latestActionTurnIndex = -1;
+  history.forEach((turn, i) => {
+    if (turn.role === "assistant" && (parseAssistantContent(turn.content).confirmActions?.length ?? 0) > 0) {
+      latestActionTurnIndex = i;
+    }
+  });
   const hasUnresolvedUpload = Boolean(lastParsed?.requestUpload) && !uploadResolutions[history.length - 1];
   const inputDisabled = sending || uploading || hasUnresolvedAction || hasUnresolvedUpload;
 
@@ -303,6 +316,7 @@ function ChatPageInner() {
                     resolution={actionResolutions[action.id]}
                     onResolve={handleActionResolved}
                     previewUrl={action.imageHash ? imageHashPreviews[action.imageHash] : undefined}
+                    superseded={i < latestActionTurnIndex}
                   />
                 ))}
                 {parsed.requestUpload && (

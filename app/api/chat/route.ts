@@ -5,7 +5,7 @@ import { resolveUserAdAccount } from "@/lib/adAccountAccess";
 import { startMetaAdsMcpSession } from "@/lib/mcp-client";
 import { AUTO_SUMMARY_PROMPT } from "@/lib/autoSummary";
 import { isWriteTool, prepareWriteAction, type SpendDetails } from "@/lib/metaWriteGate";
-import { createPendingAction } from "@/lib/pendingActions";
+import { createPendingAction, supersedePendingActionsForUser } from "@/lib/pendingActions";
 import { formatTodayForPrompt, BUSINESS_TIMEZONE } from "@/lib/campaignScheduling";
 import type { LaunchCardFields } from "@/lib/launchCardFields";
 import type { BudgetMigrationCardFields } from "@/lib/budgetMigration";
@@ -412,6 +412,19 @@ export async function POST(req: NextRequest) {
     if (!finalText) {
       finalText =
         "I wasn't able to finish that within the allotted number of tool calls - try asking a more specific question.";
+    }
+
+    // This turn proposed something new - any review card still open from an
+    // earlier turn is now stale (the conversation has moved on, possibly
+    // with a revised amount, image, or target). Discard those so the old
+    // card's id can never be confirmed, and the earlier UI render for it can
+    // be shown as superseded instead of a live, clickable form (see
+    // app/(dashboard)/chat/page.tsx and ConfirmActionCard's `superseded` prop).
+    if (pendingActionsThisTurn.length > 0) {
+      supersedePendingActionsForUser(
+        userId,
+        pendingActionsThisTurn.map((a) => a.id),
+      );
     }
 
     // Carried in the reply text itself (same convention as the existing

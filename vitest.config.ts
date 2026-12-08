@@ -13,6 +13,15 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "."),
+      // Outside Next's own server bundler there's no "react-server" build
+      // condition to pick server-only's noop "empty.js" export, so plain
+      // Node (vitest included) resolves its default export instead, which
+      // throws unconditionally on import. lib/pendingActions.ts imports
+      // "server-only" (it really only belongs on the server, same as the
+      // other write-tool lib modules) but is otherwise pure in-memory logic
+      // with no I/O, so it's worth unit testing - this alias is the test-only
+      // equivalent of the condition Next.js applies at build time.
+      "server-only": path.resolve(__dirname, "node_modules/server-only/empty.js"),
     },
   },
 });

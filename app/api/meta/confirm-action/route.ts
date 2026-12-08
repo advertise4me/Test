@@ -3,7 +3,13 @@ import { getCurrentUserId } from "@/lib/session";
 import { prisma } from "@/lib/db";
 import { resolveUserAdAccount } from "@/lib/adAccountAccess";
 import { startMetaAdsMcpSession } from "@/lib/mcp-client";
-import { createPendingAction, consumePendingAction, discardPendingAction, getPendingAction } from "@/lib/pendingActions";
+import {
+  createPendingAction,
+  consumePendingAction,
+  discardPendingAction,
+  getPendingAction,
+  supersedePendingActionsForUser,
+} from "@/lib/pendingActions";
 import { WRITE_TOOL_NAMES, enforceExecutionInvariants, type SpendDetails } from "@/lib/metaWriteGate";
 import { getCurrentTermsVersion } from "@/lib/legal";
 import type { LaunchCampaignBundleResult, LaunchStep } from "@/mcp-server/meta-client";
@@ -307,6 +313,10 @@ async function handleLaunchCampaignResult(
     undefined,
     undefined,
   );
+  // The action that just partially failed is already gone (consumePendingAction,
+  // above, in the caller) - but if anything else was separately awaiting
+  // confirmation for this user, this retry is now the only current one.
+  supersedePendingActionsForUser(userId, [retry.id]);
 
   return NextResponse.json({
     status: "partial_failure",

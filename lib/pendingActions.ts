@@ -106,3 +106,33 @@ export function consumePendingAction(id: string): PendingAction | undefined {
 export function discardPendingAction(id: string): void {
   store.delete(id);
 }
+
+/**
+ * All non-expired pending action ids currently stored for a user, oldest
+ * first. Used to find whatever a brand-new proposal this same turn is about
+ * to supersede - see supersedePendingActionsForUser below.
+ */
+export function listPendingActionIdsForUser(userId: string): string[] {
+  sweepExpired();
+  const ids: string[] = [];
+  for (const action of store.values()) {
+    if (action.userId === userId) ids.push(action.id);
+  }
+  return ids;
+}
+
+/**
+ * Discards every pending action for a user except the ones just created,
+ * so an older, now-superseded review card can never be approved (or
+ * mistakenly reported as still-pending) once a newer one replaces it in the
+ * conversation. Call once per chat turn, after creating this turn's new
+ * action(s) - not from inside createPendingAction itself, since several
+ * actions proposed together in the same turn (e.g. two separate pauses) are
+ * siblings, not supersessions of one another.
+ */
+export function supersedePendingActionsForUser(userId: string, keepIds: Iterable<string>): void {
+  const keep = new Set(keepIds);
+  for (const id of listPendingActionIdsForUser(userId)) {
+    if (!keep.has(id)) store.delete(id);
+  }
+}
