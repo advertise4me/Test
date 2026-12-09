@@ -51,6 +51,10 @@ model User {
 
   emailChangeTokens   EmailChangeToken[]
   passwordResetTokens PasswordResetToken[]
+
+  // Standalone widget launches (new-campaign-widget spec, Phase 6) - see
+  // CampaignLaunch below.
+  campaignLaunches CampaignLaunch[]
 }
 
 // Single-use, short-expiry token proving control of a NEW email address
@@ -266,6 +270,39 @@ model AdActionApproval {
 // (app/(dashboard)/layout.tsx's version-mismatch gate -> app/accept-terms).
 // This is an append-only audit log, not a toggle - a user's "current"
 // acceptance is whichever row has the latest acceptedAt.
+// One row per widget launch attempt (new-campaign-widget spec, Phase 6) -
+// the idempotency/resume record for POST /api/campaigns/launch. launchId is
+// generated once by CampaignWidget.tsx when the user reaches the Review
+// step and kept stable across retries/double-taps, so a repeated request
+// with the same launchId can be recognized here instead of ever building a
+// second campaign. status is "pending" (row claimed, no outcome recorded
+// yet - should only be observed mid-request, never at rest), "partial"
+// (some Meta objects exist - see createdIds - but the launch isn't done:
+// either still mid-creation or mid-activation), "complete" (fully done for
+// what was asked: all paused, or paused-then-activated if goLive was set),
+// or "failed" (nothing was created - the very first Meta call failed).
+// createdIds is JSON shaped like
+// { campaignId?, adSetId?, creativeId?, adId?, activated?: { campaign?, adSet?, ad? } } -
+// read back by lib/campaignLaunch.ts on a retry to resume from exactly
+// where a previous attempt stopped, never recreating an object that
+// already exists. failedStep/errorMessage are only set on "partial"/
+// "failed" - errorMessage is always the plain-language translation (see
+// lib/launchFailureMessages.ts), never a raw Meta API error.
+model CampaignLaunch {
+  id           String   @id @default(cuid())
+  launchId     String   @unique
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status       String
+  createdIds   Json
+  failedStep   String?
+  errorMessage String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([userId, createdAt])
+}
+
 model TermsAcceptance {
   id           String   @id @default(cuid())
   userId       String

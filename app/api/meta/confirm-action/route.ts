@@ -13,7 +13,8 @@ import {
 import { WRITE_TOOL_NAMES, enforceExecutionInvariants, type SpendDetails } from "@/lib/metaWriteGate";
 import { checkPageAssignment } from "@/lib/pageAssignmentGate";
 import { getCurrentTermsVersion } from "@/lib/legal";
-import type { LaunchCampaignBundleResult, LaunchStep } from "@/mcp-server/meta-client";
+import { buildFullFailureMessage, buildPartialFailureMessage } from "@/lib/launchFailureMessages";
+import type { LaunchCampaignBundleResult } from "@/mcp-server/meta-client";
 
 // The only place in this app that is allowed to actually call a Meta write
 // tool. app/api/chat/route.ts never calls one directly - it only ever
@@ -67,47 +68,6 @@ function buildSuccessDetail(tool: string, input: Record<string, unknown>, result
         : `Archived "${String(input.object_name)}".`;
     default:
       return "Done.";
-  }
-}
-
-/**
- * Plain-language status for a launch_campaign attempt that failed before
- * anything at all was created (the "campaign" step itself) - this is an
- * ordinary failure, same shape as any other write tool's error, no retry
- * scaffolding needed since nothing exists yet to resume from.
- */
-function buildFullFailureMessage(error?: string): string {
-  const reason = error || "something went wrong on Meta's side";
-  return `The campaign couldn't be created - ${reason}. Nothing was created or changed; try again, or tell me what to change.`;
-}
-
-/**
- * Plain-language status for a launch_campaign attempt that got partway
- * through before failing (point 3/4 of the Dec 2026 bug fix): says exactly
- * which levels exist and which don't, in outcomes a non-technical user can
- * act on - never a raw Meta API error, a tool name, or "nothing happened"
- * when something in fact did.
- */
-function buildPartialFailureMessage(failedStep: LaunchStep, error?: string): string {
-  const reason = error || "something went wrong on Meta's side";
-  switch (failedStep) {
-    case "ad_set":
-      return (
-        `The campaign was created, but the ad set (budget and targeting) couldn't be - ${reason}. ` +
-        "Nothing is live or spending yet. You can retry that step below, or tell me what to change."
-      );
-    case "creative":
-      return (
-        `The campaign and ad set were created, but the ad image and copy couldn't be turned into an ad yet - ${reason}. ` +
-        "Nothing is live or spending yet. You can retry that step below, or tell me what to change."
-      );
-    case "ad":
-      return (
-        `The campaign, ad set, and ad creative were all created, but the ad itself couldn't be - ${reason}. ` +
-        "Nothing is live or spending yet. You can retry that step below, or tell me what to change."
-      );
-    case "campaign":
-      return buildFullFailureMessage(error);
   }
 }
 
@@ -331,7 +291,11 @@ async function handleLaunchCampaignResult(
 
   return NextResponse.json({
     status: "partial_failure",
-    detail: buildPartialFailureMessage(result.failedStep, result.error),
+    detail: buildPartialFailureMessage(
+      result.failedStep,
+      result.error,
+      "You can retry that step below, or tell me what to change.",
+    ),
     retryActionId: retry.id,
   });
 }

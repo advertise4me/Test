@@ -772,7 +772,12 @@ export interface LaunchCampaignBundleInput {
     message: string;
     headline?: string;
     callToAction?: string;
-    imageHash: string;
+    /** Use for an image ad. Exactly one of imageHash / videoId must be set. */
+    imageHash?: string;
+    /** Use for a video ad - the id returned by uploadAdVideo. */
+    videoId?: string;
+    /** Required alongside videoId - a still-frame thumbnail image hash (see lib/creativeSpec.ts's generateVideoThumbnail). */
+    videoThumbnailImageHash?: string;
   };
   /** The connected Facebook Page to post the ad creative as. */
   pageId?: string;
@@ -862,6 +867,8 @@ export async function launchCampaignBundle(
         headline: input.ad.headline,
         callToAction: input.ad.callToAction,
         imageHash: input.ad.imageHash,
+        videoId: input.ad.videoId,
+        videoThumbnailImageHash: input.ad.videoThumbnailImageHash,
       });
       creativeId = result.id;
     } catch (error) {

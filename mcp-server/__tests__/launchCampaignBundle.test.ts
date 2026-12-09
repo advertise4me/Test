@@ -261,6 +261,39 @@ describe("launchCampaignBundle", () => {
     expect(objectStorySpec.page_id).toBe("page_42");
   });
 
+  // Phase 6 (new-campaign-widget spec): the widget's Creative step has
+  // uploaded a video + auto-generated thumbnail since Phase 5, specifically
+  // for whenever a launch call could use them - this is that call actually
+  // using them. createAdCreative itself already supported video_data; this
+  // is the bundle helper's input/wiring catching up to it.
+  it("builds a video_data creative (not link_data/image_hash) when the ad carries a videoId", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
+      if (url.includes("/adsets")) return jsonResponse({ id: "adset_1" });
+      if (url.includes("/adcreatives")) return jsonResponse({ id: "creative_1" });
+      if (url.includes("/ads")) return jsonResponse({ id: "ad_1" });
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    const result = await launchCampaignBundle(
+      config,
+      baseInput({ ad: { name: "Ad 1", link: "https://example.com", message: "Watch this", videoId: "video_1", videoThumbnailImageHash: "thumb_1" } }),
+    );
+
+    expect(result.failedStep).toBeUndefined();
+    const creativeCall = fetchMock.mock.calls.find(([url]) => (url as string).includes("/adcreatives"));
+    const params = new URLSearchParams(String(creativeCall?.[1]?.body));
+    const objectStorySpec = JSON.parse(params.get("object_story_spec") as string);
+    expect(objectStorySpec.video_data).toEqual({
+      video_id: "video_1",
+      title: undefined,
+      message: "Watch this",
+      call_to_action: undefined,
+      image_hash: "thumb_1",
+    });
+    expect(objectStorySpec.link_data).toBeUndefined();
+  });
+
   it("fails the creative step in plain language when no Facebook Page is linked", async () => {
     fetchMock.mockImplementation(async (url: string) => {
       if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });

@@ -201,6 +201,15 @@ function ChatPageInner() {
     setActionResolutions((prev) => ({ ...prev, [id]: resolution }));
   }
 
+  // CampaignWidget.tsx's onLaunched - a successful POST /api/campaigns/launch
+  // (Phase 6) never goes through Claude, so there's no real assistant turn to
+  // append it to; this appends a plain "assistant"-role message instead,
+  // which renders exactly like a normal reply (parseAssistantContent finds
+  // no fenced blocks in it, just prose) without ever claiming Claude said it.
+  function handleCampaignLaunched(message: string) {
+    setHistory((prev) => [...prev, { role: "assistant", content: message }]);
+  }
+
   // Called when CreativeUploadCard (shown for a request_creative_upload tool
   // call - see the ```request_upload block parsed below) finishes an
   // upload. Remembers a thumbnail for this image_hash for the rest of the
@@ -365,6 +374,10 @@ function ChatPageInner() {
                   <CampaignWidget
                     initialData={parsed.campaignForm}
                     onClose={() => setCampaignWidgetClosed((prev) => ({ ...prev, [i]: true }))}
+                    onLaunched={(message) => {
+                      handleCampaignLaunched(message);
+                      setCampaignWidgetClosed((prev) => ({ ...prev, [i]: true }));
+                    }}
                   />
                 )}
                 {isLastTurn &&
@@ -418,7 +431,15 @@ function ChatPageInner() {
             </div>
           </div>
         )}
-        {widgetOpen && <CampaignWidget onClose={() => setWidgetOpen(false)} />}
+        {widgetOpen && (
+          <CampaignWidget
+            onClose={() => setWidgetOpen(false)}
+            onLaunched={(message) => {
+              handleCampaignLaunched(message);
+              setWidgetOpen(false);
+            }}
+          />
+        )}
         <div ref={bottomRef} />
       </div>
 

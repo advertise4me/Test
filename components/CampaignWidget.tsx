@@ -27,10 +27,10 @@ import {
 } from "@/lib/creativeSpec";
 
 // The real 5-step guided widget (new-campaign-widget spec, section 3): Goal,
-// Where, Budget, Creative+copy, Review. One piece is deliberately stubbed
-// here, with its own dedicated later phase:
-//  - Step 5's "Create" buttons show a stub message instead of calling a real
-//    launch endpoint (Phase 6) - nothing is ever sent to Meta from here yet.
+// Where, Budget, Creative+copy, Review. Step 5's "Create" buttons call the
+// real launch endpoint (Phase 6, POST /api/campaigns/launch -
+// lib/campaignLaunch.ts) - never Claude/chat, a plain server-side call
+// straight into mcp-server/meta-client.ts.
 //
 // Step 3's budget chips and step 4's ad copy are now drafted by one cheap
 // Claude call each (Phase 4, POST /api/campaigns/draft - see
@@ -39,6 +39,61 @@ import {
 // calls fall back to the deterministic rule-based chips/template from
 // lib/campaignPresets.ts if the draft call fails or is slow, so the widget
 // never blocks on it.
+
+// Stable per in-progress widget instance - generated once (lazily) and
+// persisted to sessionStorage so a page refresh or re-render mid-flow keeps
+// using the same id rather than ever risking two campaigns for one Review-
+// step submission (see lib/campaignLaunch.ts's idempotency check, keyed on
+// this value). Cleared once a launch actually completes, so the next
+// brand-new campaign gets its own fresh id.
+const LAUNCH_ID_STORAGE_KEY = "campaign-widget-launch-id";
+
+function readOrCreateLaunchId(): string {
+  try {
+    const existing = sessionStorage.getItem(LAUNCH_ID_STORAGE_KEY);
+    if (existing) return existing;
+  } catch {
+    // sessionStorage unavailable (private mode, etc.) - fall through to a
+    // fresh, in-memory-only id; it just won't survive a refresh.
+  }
+  const id = crypto.randomUUID();
+  try {
+    sessionStorage.setItem(LAUNCH_ID_STORAGE_KEY, id);
+  } catch {
+    // Best-effort only.
+  }
+  return id;
+}
+
+function clearStoredLaunchId(): void {
+  try {
+    sessionStorage.removeItem(LAUNCH_ID_STORAGE_KEY);
+  } catch {
+    // Best-effort only.
+  }
+}
+
+interface LaunchSuccess {
+  campaignId?: string;
+  adSetId?: string;
+  adId?: string;
+  live?: boolean;
+  adsManagerUrl?: string;
+}
+
+/** The one short assistant-style chat message a successful launch appends - see onLaunched below. */
+function buildLaunchMessage(result: LaunchSuccess): string {
+  const statusLabel = result.live ? "Live - spending now" : "Paused - not spending yet";
+  const idsLine = `Campaign id: ${result.campaignId ?? "—"} · Ad set id: ${result.adSetId ?? "—"} · Ad id: ${result.adId ?? "—"}`;
+  const link = result.adsManagerUrl ? `\n\n[View in Ads Manager](${result.adsManagerUrl})` : "";
+  return `Your campaign is ready. Status: **${statusLabel}**.\n\n${idsLine}${link}`;
+}
+
+interface LaunchError {
+  message: string;
+  /** True when something was already created and a same-step retry can pick up where it left off (lib/campaignLaunch.ts resumes from the stored createdIds either way - this only changes the button label/framing). */
+  retryable: boolean;
+}
 
 const GOAL_ICONS: Record<CampaignGoal, typeof Phone> = {
   calls: Phone,
@@ -85,9 +140,20 @@ interface CampaignFormData {
 
 export default function CampaignWidget({
   onClose,
+  onLaunched,
   initialData,
 }: {
   onClose: () => void;
+  /**
+   * Called once, right after a successful launch (POST /api/campaigns/launch
+   * returns status "complete") - message is the one short assistant-style
+   * line to append to the chat history (see components used for "system"-role
+   * turns in app/(dashboard)/chat/page.tsx; this uses the plain "assistant"
+   * role instead, since it reads as a normal reply, just not one Claude
+   * generated). The caller is responsible for both appending it and closing
+   * this widget - this component never touches chat history itself.
+   */
+  onLaunched?: (message: string) => void;
   /** Whatever the assistant already gathered before handing off - see the ```campaign_form fence in app/api/chat/route.ts's system prompt. Takes priority over any BusinessProfile/lastCampaignDefaults value for the same field. */
   initialData?: CampaignFormSpec;
 }) {
@@ -110,7 +176,11 @@ export default function CampaignWidget({
   const [specStatus, setSpecStatus] = useState<SpecStatus | null>(null);
   const [specWarnings, setSpecWarnings] = useState<string[]>([]);
   const [goLiveChecked, setGoLiveChecked] = useState(false);
-  const [stubMessage, setStubMessage] = useState<string | null>(null);
+  const [launchId] = useState(readOrCreateLaunchId);
+  // Which button's request is in flight, if any - also doubles as the retry
+  // target (a retry re-sends the same goLive intent the failed attempt had).
+  const [launching, setLaunching] = useState<"paused" | "live" | null>(null);
+  const [launchError, setLaunchError] = useState<LaunchError | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // AI-drafted budgets + copy (Phase 4). draftBudgets stays null until the
@@ -342,12 +412,45 @@ export default function CampaignWidget({
     setSpecWarnings([]);
   }
 
-  function handleCreate(goLive: boolean) {
-    setStubMessage(
-      goLive
-        ? "Launch endpoint coming in Phase 6 - nothing was created and no money will be spent yet."
-        : "Launch endpoint coming in Phase 6 - nothing was created yet.",
-    );
+  async function handleCreate(goLive: boolean) {
+    if (launching) return;
+    setLaunching(goLive ? "live" : "paused");
+    setLaunchError(null);
+    try {
+      const res = await fetch("/api/campaigns/launch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          launchId,
+          goal: form.goal,
+          city: form.city,
+          radiusMiles: form.radiusMiles,
+          dailyBudget: form.dailyBudget,
+          mediaKind: form.mediaKind,
+          mediaRef: form.mediaRef,
+          videoThumbnailHash: form.videoThumbnailHash,
+          headline: form.headline,
+          primaryText: form.primaryText,
+          goLive,
+          // Only the explicit widget checkbox counts - never implied by goLive alone (lib/campaignLaunch.ts requires both).
+          confirmedSpend: goLive && goLiveChecked,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setLaunchError({
+          message: data.error || "Something went wrong talking to Meta.",
+          retryable: data.status === "partial",
+        });
+        return;
+      }
+      clearStoredLaunchId();
+      onLaunched?.(buildLaunchMessage(data as LaunchSuccess));
+    } catch {
+      setLaunchError({ message: "Network error - please try again.", retryable: true });
+    } finally {
+      setLaunching(null);
+    }
   }
 
   const preset = form.goal ? getCampaignGoalPreset(form.goal) : null;
@@ -702,30 +805,34 @@ export default function CampaignWidget({
           <div className="flex flex-col gap-2">
             <button
               type="button"
+              disabled={launching !== null}
               onClick={() => handleCreate(false)}
-              className="rounded-[var(--db-radius-pill)] px-4 py-2.5 text-sm font-semibold text-white"
+              className="rounded-[var(--db-radius-pill)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
               style={{ background: "var(--db-accent)" }}
             >
-              Create (paused)
+              {launching === "paused" ? "Creating…" : launchError ? "Retry (paused)" : "Create (paused)"}
             </button>
             <button
               type="button"
-              disabled={!goLiveChecked}
+              disabled={!goLiveChecked || launching !== null}
               onClick={() => handleCreate(true)}
               className="rounded-[var(--db-radius-pill)] px-4 py-2.5 text-sm font-medium disabled:opacity-50"
               style={{ background: "var(--db-surface-2)", color: "var(--db-text-primary)", border: "var(--db-border-width) solid var(--db-border)" }}
             >
-              Create and go live now
+              {launching === "live" ? "Creating…" : launchError ? "Retry and go live now" : "Create and go live now"}
             </button>
           </div>
 
-          {stubMessage && (
+          {launchError && (
             <div
               className="flex items-start gap-2 rounded-[var(--db-radius-pill)] p-3 text-xs"
-              style={{ background: "var(--db-warning-bg)", color: "var(--db-warning-text)" }}
+              style={{ background: "var(--db-danger-bg)", color: "var(--db-danger-text)" }}
             >
               <AlertTriangle size={14} strokeWidth={dashboardIconStrokeWidth} className="mt-0.5 shrink-0" />
-              <span>{stubMessage}</span>
+              <span>
+                {launchError.message}
+                {launchError.retryable ? " Whatever was already created stays paused - pick a button above to retry." : ""}
+              </span>
             </div>
           )}
         </div>

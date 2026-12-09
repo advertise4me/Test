@@ -1,0 +1,148 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getCurrentUserId } from "@/lib/session";
+import { resolveUserAdAccount } from "@/lib/adAccountAccess";
+import { checkPageAssignment } from "@/lib/pageAssignmentGate";
+import { getBusinessProfile, saveLastCampaignDefaults } from "@/lib/businessProfile";
+import { campaignLaunchRequestSchema } from "@/lib/campaignSchema";
+import { buildLaunchBundleInput } from "@/lib/campaignLaunchPayload";
+import { buildAdsManagerUrl, launchCampaign, type LaunchCreatedIds } from "@/lib/campaignLaunch";
+
+// Backs CampaignWidget.tsx's Review step "Create (paused)" / "Create and go
+// live now" buttons (new-campaign-widget spec, Phase 6). This is the only
+// step in the whole widget that actually spends real ad budget, so unlike
+// every other route in this app it deliberately never goes through the
+// chat/Claude tool-use loop at all - it's a plain server-side function-call
+// sequence straight into mcp-server/meta-client.ts's already-fixed
+// createCampaign/createAdSet/createAdCreative/createAd/launchCampaignBundle,
+// through lib/campaignLaunch.ts's idempotent orchestration.
+//
+// Every value that actually reaches Meta (ad account, Page, access token,
+// business website link) is resolved server-side from the logged-in
+// session - the request body only ever supplies what the widget itself
+// collected (goal/city/budget/creative/copy) plus the client-generated
+// launchId, exactly the same trust boundary app/api/meta/confirm-action/
+// route.ts already enforces for the chat flow.
+
+function buildSuccessResponse(adAccountId: string, createdIds: LaunchCreatedIds, activated: boolean) {
+  return NextResponse.json({
+    status: "complete" as const,
+    campaignId: createdIds.campaignId,
+    adSetId: createdIds.adSetId,
+    creativeId: createdIds.creativeId,
+    adId: createdIds.adId,
+    live: activated && Boolean(createdIds.activated?.campaign && createdIds.activated?.adSet && createdIds.activated?.ad),
+    adsManagerUrl: buildAdsManagerUrl(adAccountId, createdIds.campaignId as string),
+  });
+}
+
+export async function POST(req: NextRequest) {
+  const userId = await getCurrentUserId();
+  if (!userId) {
+    return NextResponse.json({ error: "Log in first." }, { status: 401 });
+  }
+
+  let json: unknown;
+  try {
+    json = await req.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
+  }
+
+  const parsed = campaignLaunchRequestSchema.safeParse(json);
+  if (!parsed.success) {
+    return NextResponse.json({ error: parsed.error.issues[0]?.message ?? "Invalid request." }, { status: 400 });
+  }
+  const payload = parsed.data;
+
+  // Resolved server-side, never trusted from the body - same pattern as
+  // app/api/meta/confirm-action/route.ts.
+  let account: Awaited<ReturnType<typeof resolveUserAdAccount>>;
+  try {
+    account = await resolveUserAdAccount(userId);
+  } catch (error) {
+    return NextResponse.json({ error: (error as Error).message }, { status: 500 });
+  }
+  if (!account) {
+    return NextResponse.json(
+      { error: "No ad account has been assigned to you yet. Ask the agency to assign one to your login." },
+      { status: 403 },
+    );
+  }
+
+  const pageCheck = checkPageAssignment("launch_campaign", account.pageId);
+  if (!pageCheck.ok) {
+    return NextResponse.json({ error: pageCheck.error }, { status: 403 });
+  }
+
+  const profile = await getBusinessProfile(userId);
+  const websiteUrl = profile?.websiteUrl?.trim();
+  if (!websiteUrl) {
+    return NextResponse.json(
+      { error: "Add a website URL to your business profile before launching a campaign." },
+      { status: 400 },
+    );
+  }
+
+  const bundle = buildLaunchBundleInput(
+    {
+      goal: payload.goal,
+      city: payload.city,
+      radiusMiles: payload.radiusMiles,
+      dailyBudget: payload.dailyBudget,
+      mediaKind: payload.mediaKind,
+      mediaRef: payload.mediaRef,
+      videoThumbnailHash: payload.videoThumbnailHash,
+      headline: payload.headline,
+      primaryText: payload.primaryText,
+    },
+    { businessName: profile?.businessName ?? null, websiteUrl },
+  );
+
+  const activate = payload.goLive && payload.confirmedSpend;
+
+  let outcome: Awaited<ReturnType<typeof launchCampaign>>;
+  try {
+    outcome = await launchCampaign({
+      userId,
+      launchId: payload.launchId,
+      config: { accessToken: account.accessToken, adAccountId: account.adAccountId },
+      bundle,
+      pageId: account.pageId as string,
+      activate,
+    });
+  } catch (error) {
+    console.error("campaigns/launch: threw", error);
+    return NextResponse.json({ error: (error as Error).message || "Something went wrong talking to Meta." }, { status: 500 });
+  }
+
+  if (outcome.status !== "complete") {
+    return NextResponse.json(
+      {
+        status: outcome.status,
+        launchId: payload.launchId,
+        campaignId: outcome.createdIds.campaignId,
+        adSetId: outcome.createdIds.adSetId,
+        creativeId: outcome.createdIds.creativeId,
+        failedStep: outcome.failedStep,
+        error: outcome.errorMessage,
+      },
+      { status: 502 },
+    );
+  }
+
+  // Best-effort - a failure here never affects what the user sees for an
+  // otherwise-successful launch (same convention as logWriteAction/
+  // logSpendApproval in app/api/meta/confirm-action/route.ts).
+  if (!outcome.repeat) {
+    await saveLastCampaignDefaults(userId, {
+      goal: payload.goal,
+      city: payload.city,
+      radiusMiles: payload.radiusMiles,
+      dailyBudget: payload.dailyBudget,
+    }).catch((error) => {
+      console.error("campaigns/launch: failed to save last campaign defaults", error);
+    });
+  }
+
+  return buildSuccessResponse(account.adAccountId, outcome.createdIds, activate);
+}
