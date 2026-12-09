@@ -50,11 +50,12 @@ endpoint - see Phase 6 below).
    goal/billing event/CTA/destination type the launch endpoint will need.
 2. **Where** - city (free text) + radius (chip or custom miles).
 3. **Budget** - suggested daily-budget chips, see Phase 4 below.
-4. **Creative** - an image upload (straight to Meta via
+4. **Creative** - an image or video upload (straight to Meta via
    `app/api/media/upload/route.ts`, never stored on our own disk - the
-   widget only keeps the returned image hash + a transient local preview
-   blob URL), a headline, and ad body copy. See Phase 4 below for how
-   these are drafted.
+   widget only keeps the returned image hash/video id + a transient local
+   preview blob URL), a headline, and ad body copy. Classified Good/Will
+   run with limits/Blocked before upload - see Phase 5 below. See Phase 4
+   below for how the headline/body are drafted.
 5. **Review** - plain-language summary + "Create (paused)" / "Create and
    go live now". Wired to a real launch endpoint in Phase 6 (not built as
    of this writing - `handleCreate` just shows a stub message).
@@ -72,10 +73,11 @@ the Creative step's headline/body/CTA/audience note.
   server-side from the session - never trusted from the client), the
   chosen goal, and, once the user has picked a creative, that image
   downscaled to max 512px JPEG server-side (`lib/downscaleImage.ts`).
-  Video creatives are out of scope for now - the widget only accepts
-  image uploads in the first place, so this never comes up; if that
-  changes, extracting a representative frame is a follow-up, not
-  something this phase builds.
+  Video creatives are still out of scope for this draft call specifically
+  (as of Phase 5, the widget's Creative step does accept video - see Phase
+  5 below - but `requestDraft` in `CampaignWidget.tsx` only re-fires for an
+  image pick, not a video one): extracting a representative frame to send
+  here instead is a follow-up, not something Phase 5 builds.
 - **Isolated call**: no tools attached, no chat history - one
   `messages.create` per request, nothing shared with the main Ads Chat
   conversation.
@@ -104,6 +106,91 @@ the Creative step's headline/body/CTA/audience note.
   on the Creative step (so the copy matches the actual visual) - two
   calls per session at most, one if no image is ever picked. Either call
   can fail/fall back independently without blocking the other.
+
+## Phase 5 - Creative spec check
+
+The Creative step (section 3, step 4) now classifies whatever file is picked
+*before* it ever reaches Meta, using `lib/creativeSpec.ts`'s
+`classifyCreativeSpec` - a pure function, unit-tested in
+`lib/__tests__/creativeSpec.test.ts`, shared by the client and the server so
+the two can't drift. It accepts images (JPG/PNG) and video (MP4/MOV, this
+phase's first video support - earlier phases only took an image here) and
+sorts every file into one of three `SpecStatus` values:
+
+- **`good`** - runs cleanly everywhere: a 4:5 ratio (within 3%) at a short
+  side of at least 1080px (video: also <=60s with audio). 4:5 is the one
+  ratio that reads reasonably across Feed, Stories, and Reels at once, so
+  it's the only one that reaches `good` on ratio alone.
+- **`limited`** ("Will run, with limits" in the widget) - uploads, but with
+  a warning for each applicable reason: a 1:1 ratio (Feed is fine, Stories/
+  Reels letterbox it) or a 9:16 ratio (Stories/Reels are fine, Feed crops
+  it) - each only native to one placement family, so neither reaches `good`
+  even at full resolution; a non-standard ratio still inside Meta's
+  4:5-1.91:1 supported range; a short side between 600-1079px; a video over
+  60s; a video with no detected audio track.
+- **`blocked`** - never uploaded, with a plain-language reason: either side
+  under 600px; an image over 30MB; HEIC/WEBP (flagged `convertible` - see
+  below); any other unsupported type; or a ratio outside the 4:5-1.91:1
+  range entirely (not in the original spec note, but Meta doesn't support
+  it either, so it's blocked rather than silently cropped into something
+  unrecognizable).
+
+**Client** (`lib/creativeSpec.ts`'s browser-only exports, all called from
+`CampaignWidget.tsx`'s `handleCreativeFile`, which replaced the old
+image-only `handleImageFile`):
+
+- `readImageDimensions` (`Image().naturalWidth/Height`) / `readVideoMetadata`
+  (a `<video>`'s `videoWidth`/`videoHeight`/`duration`, plus a best-effort
+  `hasAudio` - `mozHasAudio`/`audioTracks` where available, else a brief
+  muted autoplay nudge to make `webkitAudioDecodedByteCount` nonzero;
+  `undefined` if no browser API for it exists, which never produces a
+  warning).
+- `convertImageToJpeg` draws a HEIC/WEBP file to canvas and re-exports it as
+  JPEG, then the result is re-classified as `jpeg`. This only actually
+  succeeds where the browser can decode the source format in an `<img>` in
+  the first place - WEBP everywhere, HEIC only in Safari. Elsewhere it
+  rejects and the widget tells the user to export the image as JPG
+  themselves instead.
+- `generateVideoThumbnail` seeks to ~1s (or the midpoint, if shorter),
+  draws that frame to a canvas sized to the video's own width/height, and
+  exports it as a JPEG blob. The widget uploads this the same way as any
+  other image (`POST /api/media/upload`) and keeps the resulting hash as
+  `videoThumbnailHash` alongside the video's own `mediaRef` - Meta's
+  `video_data` needs a thumbnail image_hash (`createAdCreative` in
+  `mcp-server/meta-client.ts` already had the field, just nothing upstream
+  ever populated it), so this is what finally fills it in for whenever
+  Phase 6 wires a launch call together.
+
+A `blocked` file is never uploaded. A `good`/`limited` file is uploaded as
+before, and the widget shows a badge (`Good` / `Will run, with limits`)
+plus each warning next to the creative in both the Creative and Review
+steps.
+
+**Server** (`app/api/media/upload/route.ts`) never trusts the client's
+report alone:
+
+- The image size ceiling moved from 10MB to 30MB (Meta's actual `adimages`
+  limit) - `MAX_IMAGE_SPEC_BYTES` in `lib/creativeSpec.ts` is now the one
+  place that number lives; the route, `CampaignWidget.tsx`, and
+  `CreativeUploadCard.tsx` (the older inline chat-upload card, unrelated to
+  this widget but sharing the same backend ceiling) all import it instead
+  of each keeping their own copy.
+- For images, it re-derives width/height/format itself from the real bytes
+  via the `image-size` package (added as a dependency rather than relying
+  on `sharp`, which is only present as Next's own optional image-optimizer
+  dependency and isn't guaranteed installed) and re-runs
+  `classifyCreativeSpec` - a server-confirmed `blocked` image is rejected
+  with a 400 before Meta's API is ever called, so a tampered or buggy
+  client can't smuggle through what the widget would have refused anyway.
+- Video width/height/duration/audio aren't cheaply re-derivable server-side
+  (no ffprobe in this route), so for video the route classifies using
+  whatever the caller reports in the `width`/`height`/`durationSeconds`/
+  `hasAudio` form fields - present whenever `CampaignWidget.tsx` is the
+  caller, absent for older image-only callers, which just get
+  `specStatus: "unknown"`.
+- Response shape (additive - existing callers reading only `kind`/`ref`/
+  `filename` are unaffected): `{ kind, ref, filename, width, height, ratio,
+  specStatus, warnings[] }`.
 
 ## Phase 6 - Launch endpoint (not yet built)
 

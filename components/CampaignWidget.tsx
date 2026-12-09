@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, ChevronLeft, FileText, Globe, ImageUp, MessageCircle, Phone, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronLeft, FileText, Globe, ImageUp, MessageCircle, Phone, X } from "lucide-react";
 import { dashboardIconStrokeWidth } from "@/lib/theme/dashboard";
 import {
   CAMPAIGN_GOALS,
@@ -13,6 +13,18 @@ import {
   type CampaignGoal,
 } from "@/lib/campaignPresets";
 import type { CampaignFormSpec } from "@/lib/parseAssistantContent";
+import {
+  classifyCreativeSpec,
+  convertImageToJpeg,
+  detectMediaFormat,
+  detectMediaKind,
+  generateVideoThumbnail,
+  isConvertibleFormat,
+  readImageDimensions,
+  readVideoMetadata,
+  type MediaKind,
+  type SpecStatus,
+} from "@/lib/creativeSpec";
 
 // The real 5-step guided widget (new-campaign-widget spec, section 3): Goal,
 // Where, Budget, Creative+copy, Review. One piece is deliberately stubbed
@@ -37,9 +49,12 @@ const GOAL_ICONS: Record<CampaignGoal, typeof Phone> = {
 
 const STEP_LABELS = ["Goal", "Where", "Budget", "Creative", "Review"];
 const RADIUS_CHIPS = [5, 10, 15, 25, 50];
-// Keep in sync with app/api/media/upload/route.ts's own limit - see
-// CreativeUploadCard.tsx, which this mirrors for the same reason.
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+const SPEC_BADGE: Record<SpecStatus, { label: string; bg: string; text: string }> = {
+  good: { label: "Good", bg: "var(--db-success-bg)", text: "var(--db-success-text)" },
+  limited: { label: "Will run, with limits", bg: "var(--db-warning-bg)", text: "var(--db-warning-text)" },
+  blocked: { label: "Blocked", bg: "var(--db-danger-bg)", text: "var(--db-danger-text)" },
+};
 
 interface BusinessProfileDefaults {
   businessName: string | null;
@@ -57,8 +72,13 @@ interface CampaignFormData {
   city: string;
   radiusMiles: number;
   dailyBudget: number;
-  imageHash: string | null;
-  imagePreviewUrl: string | null;
+  /** Image hash or video id, whichever the upload returned. */
+  mediaKind: MediaKind | null;
+  mediaRef: string | null;
+  /** Transient local blob: preview - the image itself, or the generated thumbnail for a video. */
+  mediaPreviewUrl: string | null;
+  /** Image hash of the auto-generated thumbnail, carried along for whenever Phase 6's launch endpoint builds a video_data creative - Meta requires one there. */
+  videoThumbnailHash: string | null;
   headline: string;
   primaryText: string;
 }
@@ -78,13 +98,17 @@ export default function CampaignWidget({
     city: initialData?.city ?? "",
     radiusMiles: initialData?.radiusMiles ?? 10,
     dailyBudget: initialData?.dailyBudget ?? 20,
-    imageHash: null,
-    imagePreviewUrl: null,
+    mediaKind: null,
+    mediaRef: null,
+    mediaPreviewUrl: null,
+    videoThumbnailHash: null,
     headline: "",
     primaryText: "",
   });
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [specStatus, setSpecStatus] = useState<SpecStatus | null>(null);
+  const [specWarnings, setSpecWarnings] = useState<string[]>([]);
   const [goLiveChecked, setGoLiveChecked] = useState(false);
   const [stubMessage, setStubMessage] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -173,43 +197,149 @@ export default function CampaignWidget({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function handleImageFile(file: File) {
-    if (!file.type.startsWith("image/")) {
-      setUploadError("Please choose an image file (JPG, PNG, etc).");
-      return;
-    }
-    if (file.size > MAX_IMAGE_BYTES) {
-      setUploadError(
-        `That image is too large (max ${Math.round(MAX_IMAGE_BYTES / (1024 * 1024))}MB) - try a smaller file.`,
-      );
+  // Creative spec check (new-campaign-widget spec, Phase 5): classifies the
+  // file the moment it's picked, before any upload happens, so a Blocked
+  // file is rejected locally with a plain-language fix instead of wasting a
+  // round trip. Good/Limited files proceed to upload, carrying the badge the
+  // widget shows in this step and in Review. Videos additionally get an
+  // auto-generated thumbnail uploaded alongside them, since Meta requires
+  // one for a video_data creative.
+  async function handleCreativeFile(file: File) {
+    setUploadError(null);
+    setSpecStatus(null);
+    setSpecWarnings([]);
+
+    const kind = detectMediaKind(file);
+    if (kind === "unsupported") {
+      setUploadError("Please choose an image (JPG, PNG) or video (MP4, MOV) file.");
       return;
     }
 
-    setUploadError(null);
+    let workingFile = file;
+    let format = detectMediaFormat(file, kind);
+
+    if (kind === "image" && isConvertibleFormat(format)) {
+      setUploading(true);
+      try {
+        workingFile = await convertImageToJpeg(file);
+        format = "jpeg";
+      } catch {
+        setUploading(false);
+        setUploadError(
+          `${format.toUpperCase()} files can't be converted automatically in this browser - export this image as a JPG and upload that instead.`,
+        );
+        return;
+      }
+    }
+
+    let width: number;
+    let height: number;
+    let durationSeconds: number | undefined;
+    let hasAudio: boolean | undefined;
+    try {
+      if (kind === "image") {
+        const dims = await readImageDimensions(workingFile);
+        width = dims.width;
+        height = dims.height;
+      } else {
+        const meta = await readVideoMetadata(workingFile);
+        width = meta.width;
+        height = meta.height;
+        durationSeconds = meta.durationSeconds;
+        hasAudio = meta.hasAudio;
+      }
+    } catch (err) {
+      setUploading(false);
+      setUploadError((err as Error).message);
+      return;
+    }
+
+    const spec = classifyCreativeSpec({
+      kind,
+      format,
+      width,
+      height,
+      fileSizeBytes: workingFile.size,
+      durationSeconds,
+      hasAudio,
+    });
+    if (spec.status === "blocked") {
+      setUploading(false);
+      setUploadError(spec.warnings[0]);
+      return;
+    }
+    setSpecStatus(spec.status);
+    setSpecWarnings(spec.warnings);
+
     setUploading(true);
     try {
+      let thumbnailHash: string | null = null;
+      let previewUrl: string | null = null;
+
+      if (kind === "video") {
+        let thumbBlob: Blob;
+        try {
+          thumbBlob = await generateVideoThumbnail(workingFile);
+        } catch (err) {
+          setUploadError((err as Error).message);
+          return;
+        }
+        const thumbForm = new FormData();
+        thumbForm.append("file", new File([thumbBlob], "thumbnail.jpg", { type: "image/jpeg" }));
+        const thumbRes = await fetch("/api/media/upload", { method: "POST", body: thumbForm });
+        const thumbData = await thumbRes.json();
+        if (!thumbRes.ok || thumbData.kind !== "image") {
+          setUploadError("Could not generate a thumbnail for this video - try a different file.");
+          return;
+        }
+        thumbnailHash = thumbData.ref as string;
+        previewUrl = URL.createObjectURL(thumbBlob);
+      } else {
+        previewUrl = URL.createObjectURL(workingFile);
+      }
+
       const formData = new FormData();
-      formData.append("file", file);
+      formData.append("file", workingFile);
+      if (kind === "video") {
+        formData.append("width", String(width));
+        formData.append("height", String(height));
+        if (durationSeconds != null) formData.append("durationSeconds", String(durationSeconds));
+        if (hasAudio != null) formData.append("hasAudio", String(hasAudio));
+      }
       const res = await fetch("/api/media/upload", { method: "POST", body: formData });
       const data = await res.json();
       if (!res.ok) {
-        setUploadError(data.error || "Could not upload this image.");
+        setUploadError(data.error || "Could not upload this file.");
         return;
       }
-      if (data.kind !== "image") {
-        setUploadError("That didn't come back as an image - try a different file.");
+      if (data.kind !== kind) {
+        setUploadError("That didn't come back as expected - try a different file.");
         return;
       }
-      setForm((f) => ({ ...f, imageHash: data.ref as string, imagePreviewUrl: URL.createObjectURL(file) }));
+
+      setForm((f) => ({
+        ...f,
+        mediaKind: kind,
+        mediaRef: data.ref as string,
+        mediaPreviewUrl: previewUrl,
+        videoThumbnailHash: thumbnailHash,
+      }));
       // Re-draft the copy to match the chosen creative (one vision-capable
-      // call) - skipped above for video since handleImageFile only accepts
-      // images in the first place.
-      if (form.goal) void requestDraft(form.goal, file);
+      // call) - image only, video creatives are out of scope for the draft
+      // endpoint (new-campaign-widget spec, Phase 4).
+      if (kind === "image" && form.goal) void requestDraft(form.goal, workingFile);
     } catch {
       setUploadError("Network error - please try again.");
     } finally {
       setUploading(false);
     }
+  }
+
+  function clearCreative() {
+    if (form.mediaPreviewUrl) URL.revokeObjectURL(form.mediaPreviewUrl);
+    setForm((f) => ({ ...f, mediaKind: null, mediaRef: null, mediaPreviewUrl: null, videoThumbnailHash: null }));
+    setSpecStatus(null);
+    setSpecWarnings([]);
   }
 
   function handleCreate(goLive: boolean) {
@@ -231,7 +361,7 @@ export default function CampaignWidget({
         : step === 2
           ? form.dailyBudget > 0
           : step === 3
-            ? form.imageHash !== null && form.primaryText.trim().length > 0
+            ? form.mediaRef !== null && form.primaryText.trim().length > 0
             : true;
 
   return (
@@ -381,23 +511,50 @@ export default function CampaignWidget({
 
       {step === 3 && (
         <div className="space-y-4">
-          {form.imagePreviewUrl ? (
-            <div className="flex items-center gap-3 rounded-[var(--db-radius-card)] p-3" style={{ background: "var(--db-success-bg)" }}>
-              {/* eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset */}
-              <img src={form.imagePreviewUrl} alt="" className="h-14 w-14 shrink-0 rounded-lg object-cover" />
-              <div className="flex-1">
-                <p className="text-sm font-medium" style={{ color: "var(--db-success-text)" }}>
-                  ✅ Image uploaded
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setForm((f) => ({ ...f, imageHash: null, imagePreviewUrl: null }))}
-                  className="text-xs underline"
-                  style={{ color: "var(--db-success-text)" }}
-                >
-                  Replace
-                </button>
+          {form.mediaRef ? (
+            <div className="space-y-2">
+              <div className="flex items-center gap-3 rounded-[var(--db-radius-card)] p-3" style={{ background: "var(--db-surface-2)" }}>
+                {form.mediaPreviewUrl && (
+                  // eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset
+                  <img src={form.mediaPreviewUrl} alt="" className="h-14 w-14 shrink-0 rounded-lg object-cover" />
+                )}
+                <div className="flex-1">
+                  <p className="text-sm font-medium" style={{ color: "var(--db-text-primary)" }}>
+                    {form.mediaKind === "video" ? "Video uploaded" : "Image uploaded"}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={clearCreative}
+                    className="text-xs underline"
+                    style={{ color: "var(--db-text-secondary)" }}
+                  >
+                    Replace
+                  </button>
+                </div>
+                {specStatus && (
+                  <span
+                    className="flex shrink-0 items-center gap-1 rounded-[var(--db-radius-pill)] px-2.5 py-1 text-xs font-semibold"
+                    style={{ background: SPEC_BADGE[specStatus].bg, color: SPEC_BADGE[specStatus].text }}
+                  >
+                    {specStatus === "good" && <CheckCircle2 size={12} strokeWidth={dashboardIconStrokeWidth} />}
+                    {SPEC_BADGE[specStatus].label}
+                  </span>
+                )}
               </div>
+              {specWarnings.length > 0 && (
+                <ul className="space-y-1">
+                  {specWarnings.map((warning) => (
+                    <li
+                      key={warning}
+                      className="flex items-start gap-2 rounded-[var(--db-radius-pill)] p-2.5 text-xs"
+                      style={{ background: "var(--db-warning-bg)", color: "var(--db-warning-text)" }}
+                    >
+                      <AlertTriangle size={14} strokeWidth={dashboardIconStrokeWidth} className="mt-0.5 shrink-0" />
+                      <span>{warning}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           ) : (
             <div
@@ -405,14 +562,14 @@ export default function CampaignWidget({
               onDrop={(e) => {
                 e.preventDefault();
                 const file = e.dataTransfer.files?.[0];
-                if (file) void handleImageFile(file);
+                if (file) void handleCreativeFile(file);
               }}
               className="flex flex-col items-center gap-2 rounded-[var(--db-radius-card)] px-4 py-6 text-center"
               style={{ border: "var(--db-border-width) dashed var(--db-border)" }}
             >
               <ImageUp size={22} strokeWidth={dashboardIconStrokeWidth} color="var(--db-text-secondary)" />
               <p className="text-sm font-medium" style={{ color: "var(--db-text-primary)" }}>
-                Upload your ad image
+                Upload your ad image or video
               </p>
               <p className="text-xs" style={{ color: "var(--db-text-secondary)" }}>
                 Drag and drop, or
@@ -424,16 +581,16 @@ export default function CampaignWidget({
                 className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
                 style={{ background: "var(--db-accent)" }}
               >
-                {uploading ? "Uploading…" : "Choose image"}
+                {uploading ? "Uploading…" : "Choose file"}
               </button>
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/*,video/*"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   e.target.value = "";
-                  if (file) void handleImageFile(file);
+                  if (file) void handleCreativeFile(file);
                 }}
                 className="hidden"
               />
@@ -511,9 +668,20 @@ export default function CampaignWidget({
             </div>
           </dl>
 
-          {form.imagePreviewUrl && (
-            // eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset
-            <img src={form.imagePreviewUrl} alt="" className="h-28 w-full rounded-[var(--db-radius-card)] object-cover" />
+          {form.mediaPreviewUrl && (
+            <div className="relative">
+              {/* eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset */}
+              <img src={form.mediaPreviewUrl} alt="" className="h-28 w-full rounded-[var(--db-radius-card)] object-cover" />
+              {specStatus && (
+                <span
+                  className="absolute right-2 top-2 flex items-center gap-1 rounded-[var(--db-radius-pill)] px-2.5 py-1 text-xs font-semibold"
+                  style={{ background: SPEC_BADGE[specStatus].bg, color: SPEC_BADGE[specStatus].text }}
+                >
+                  {specStatus === "good" && <CheckCircle2 size={12} strokeWidth={dashboardIconStrokeWidth} />}
+                  {SPEC_BADGE[specStatus].label}
+                </span>
+              )}
+            </div>
           )}
 
           <p className="text-sm" style={{ color: "var(--db-text-secondary)" }}>

@@ -3,12 +3,13 @@
 import { useRef, useState } from "react";
 import { AlertTriangle, ImageUp } from "lucide-react";
 import { dashboardIconStrokeWidth } from "@/lib/theme/dashboard";
+import { MAX_IMAGE_SPEC_BYTES } from "@/lib/creativeSpec";
 
-// Keep in sync with app/api/media/upload/route.ts's own MAX_IMAGE_BYTES - this
-// is just an early, friendlier rejection so the user doesn't wait on a round
-// trip to find out a huge file won't be accepted; the server still enforces
-// its own limit regardless of what this checks.
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+// Same ceiling app/api/media/upload/route.ts enforces - this is just an
+// early, friendlier rejection so the user doesn't wait on a round trip to
+// find out a huge file won't be accepted; the server still enforces its own
+// limit regardless of what this checks.
+const MAX_IMAGE_BYTES = MAX_IMAGE_SPEC_BYTES;
 
 export interface UploadResolution {
   imageHash: string;
