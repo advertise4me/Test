@@ -72,6 +72,7 @@ export async function POST(req: NextRequest) {
     goal,
     language: profile?.language ?? "en",
     imageBase64,
+    userId,
   });
 
   return NextResponse.json(draft);

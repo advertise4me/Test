@@ -11,6 +11,10 @@ import { formatTodayForPrompt, BUSINESS_TIMEZONE } from "@/lib/campaignSchedulin
 import type { LaunchCardFields } from "@/lib/launchCardFields";
 import type { BudgetMigrationCardFields } from "@/lib/budgetMigration";
 import type { DeleteCardFields } from "@/lib/deleteCardFields";
+import { isChatTurn, trimChatHistory, type ChatTurn } from "@/lib/chatHistory";
+import { trimInsightsResult } from "@/lib/insightsTrimming";
+import { selectChatTools } from "@/lib/chatToolFilter";
+import { logUsage } from "@/lib/usageLog";
 
 // See the claude-api skill for current model IDs - claude-opus-5 is the
 // current default recommendation. Override with CLAUDE_MODEL if desired.
@@ -168,21 +172,6 @@ This shape is only for that one opening message. Your reply to the user's next m
 that, goes back to the normal free-form format described above, with no forced recommendation structure.`;
 }
 
-interface ChatTurn {
-  // "system" is a client-originated turn that isn't something the user typed
-  // (e.g. the upload_confirmed follow-up CreativeUploadCard sends) - shown
-  // distinctly in the UI, but still sent to Claude as a "user" message since
-  // the Messages API only accepts user/assistant roles mid-conversation.
-  role: "user" | "assistant" | "system";
-  content: string;
-}
-
-function isChatTurn(value: unknown): value is ChatTurn {
-  if (!value || typeof value !== "object") return false;
-  const t = value as Record<string, unknown>;
-  return (t.role === "user" || t.role === "assistant" || t.role === "system") && typeof t.content === "string";
-}
-
 export async function POST(req: NextRequest) {
   const userId = await getCurrentUserId();
   if (!userId) {
@@ -258,6 +247,13 @@ export async function POST(req: NextRequest) {
     );
   }
   const chatTools = toolSchemas.filter((tool) => !EXCLUDED_FROM_CHAT_TOOL_NAMES.has(tool.name));
+  // Further narrowed per-message (Phase 7's "send only relevant tools per
+  // message type" guardrail) - a clearly read-only question never needs the
+  // remaining write tools' (longer) schemas on every turn. Decided once from
+  // the user's own message, not re-decided per tool-loop iteration below, so
+  // a single turn's tool list stays consistent across its own follow-up
+  // tool calls.
+  const toolsForThisMessage = selectChatTools(message, chatTools);
 
   // A plain `let`'s narrowing (the `if (!account) return` above) doesn't
   // carry into a nested closure - capture it once, here, as a const.
@@ -282,8 +278,12 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    // Trimmed to a recent window before ever reaching Claude (Phase 7's
+    // "trim chat history" guardrail) - priorTurns itself stays untrimmed,
+    // since it's also what gets stored back into updatedHistory below for
+    // the client's own full transcript.
     const messages: Anthropic.MessageParam[] = [
-      ...priorTurns.map((t): Anthropic.MessageParam => ({
+      ...trimChatHistory(priorTurns).map((t): Anthropic.MessageParam => ({
         role: t.role === "assistant" ? "assistant" : "user",
         content: t.content,
       })),
@@ -313,8 +313,15 @@ export async function POST(req: NextRequest) {
         model: MODEL,
         max_tokens: 4096,
         system: systemPrompt,
-        tools: chatTools,
+        tools: toolsForThisMessage,
         messages,
+      });
+      logUsage({
+        userId,
+        route: "chat",
+        model: MODEL,
+        inputTokens: response.usage?.input_tokens ?? 0,
+        outputTokens: response.usage?.output_tokens ?? 0,
       });
 
       if (response.stop_reason === "tool_use") {
@@ -386,7 +393,14 @@ export async function POST(req: NextRequest) {
             // here, so a conversation that doesn't need one never spawns one.
             const session = await ensureMcpSession();
             const text = await session.callTool(block.name, input);
-            toolResults.push({ type: "tool_result", tool_use_id: block.id, content: text });
+            // get_insights in particular can come back with many rows/fields
+            // - shrink it to what this app actually reads before it's fed
+            // back to Claude (Phase 7's "truncate large tool results"
+            // guardrail). Every other read tool already caps its own row
+            // count via its own `limit` parameter, so nothing further is
+            // needed here for those.
+            const content = block.name === "get_insights" ? trimInsightsResult(text) : text;
+            toolResults.push({ type: "tool_result", tool_use_id: block.id, content });
           } catch (error) {
             toolResults.push({
               type: "tool_result",

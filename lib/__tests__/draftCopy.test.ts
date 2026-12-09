@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // call - they assert the *shape* of the request (model, no tools, no
 // history, cached static system prompt) and the fallback behavior, not
 // anything about a real model's output.
-const { createMock, AnthropicMock } = vi.hoisted(() => {
+const { createMock, AnthropicMock, logUsageMock } = vi.hoisted(() => {
   const createMock = vi.fn();
+  const logUsageMock = vi.fn();
   class AnthropicMock {
     apiKey: string;
     defaultHeaders?: Record<string, string>;
@@ -15,10 +16,14 @@ const { createMock, AnthropicMock } = vi.hoisted(() => {
       this.defaultHeaders = opts.defaultHeaders;
     }
   }
-  return { createMock, AnthropicMock };
+  return { createMock, AnthropicMock, logUsageMock };
 });
 
 vi.mock("@anthropic-ai/sdk", () => ({ default: AnthropicMock }));
+// Keeps this file from ever touching Prisma/the DB - the write path itself
+// is covered by lib/__tests__/usageLog.test.ts; this only asserts draftCopy
+// calls it with the right arguments.
+vi.mock("@/lib/usageLog", () => ({ logUsage: logUsageMock }));
 
 import { CampaignDraftSchema, generateCampaignDraft } from "../draftCopy";
 import { getFallbackDraft } from "../campaignPresets";
@@ -31,8 +36,8 @@ const PROFILE = {
   phone: null,
 };
 
-function textResponse(json: unknown) {
-  return { content: [{ type: "text", text: JSON.stringify(json) }] };
+function textResponse(json: unknown, usage?: { input_tokens: number; output_tokens: number }) {
+  return { content: [{ type: "text", text: JSON.stringify(json) }], usage };
 }
 
 const VALID_DRAFT = {
@@ -70,6 +75,7 @@ describe("CampaignDraftSchema", () => {
 describe("generateCampaignDraft", () => {
   beforeEach(() => {
     createMock.mockReset();
+    logUsageMock.mockReset();
     process.env.ANTHROPIC_API_KEY = "test-key";
     delete process.env.ANTHROPIC_WORKSPACE_ID;
   });
@@ -80,7 +86,7 @@ describe("generateCampaignDraft", () => {
 
   it("falls back to the deterministic template without calling Claude when there's no API key", async () => {
     delete process.env.ANTHROPIC_API_KEY;
-    const result = await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en" });
+    const result = await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "test-user" });
     expect(createMock).not.toHaveBeenCalled();
     expect(result).toEqual(getFallbackDraft("calls", "restaurant", "en"));
   });
@@ -88,7 +94,7 @@ describe("generateCampaignDraft", () => {
   it("calls Claude once with no tools, no history, and a cached static system prompt", async () => {
     createMock.mockResolvedValue(textResponse(VALID_DRAFT));
 
-    const result = await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en" });
+    const result = await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "test-user" });
 
     expect(result).toEqual(VALID_DRAFT);
     expect(createMock).toHaveBeenCalledTimes(1);
@@ -102,9 +108,30 @@ describe("generateCampaignDraft", () => {
     expect(call.system[0].text).toContain("STRICT JSON");
   });
 
+  it("logs the call's token usage for UsageLog, tagged with the campaign_draft route", async () => {
+    createMock.mockResolvedValue(textResponse(VALID_DRAFT, { input_tokens: 123, output_tokens: 45 }));
+
+    await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "user-abc" });
+
+    expect(logUsageMock).toHaveBeenCalledTimes(1);
+    expect(logUsageMock).toHaveBeenCalledWith({
+      userId: "user-abc",
+      route: "campaign_draft",
+      model: "claude-haiku-4-5",
+      inputTokens: 123,
+      outputTokens: 45,
+    });
+  });
+
+  it("never calls logUsage when there's no API key (no Claude call was made)", async () => {
+    delete process.env.ANTHROPIC_API_KEY;
+    await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "user-abc" });
+    expect(logUsageMock).not.toHaveBeenCalled();
+  });
+
   it("uses the Spanish system prompt when the profile's language is es", async () => {
     createMock.mockResolvedValue(textResponse(VALID_DRAFT));
-    await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "es" });
+    await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "es", userId: "test-user" });
     const call = createMock.mock.calls[0][0];
     expect(call.system[0].text).toContain("JSON estricto");
     expect(call.system[0].text).not.toContain("STRICT JSON");
@@ -113,7 +140,7 @@ describe("generateCampaignDraft", () => {
   it("attaches a base64 image content block only when an image is provided", async () => {
     createMock.mockResolvedValue(textResponse(VALID_DRAFT));
 
-    await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", imageBase64: "AAA=" });
+    await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", imageBase64: "AAA=", userId: "test-user" });
     const withImage = createMock.mock.calls[0][0];
     expect(withImage.messages[0].content).toHaveLength(2);
     expect(withImage.messages[0].content[1]).toEqual({
@@ -122,14 +149,14 @@ describe("generateCampaignDraft", () => {
     });
 
     createMock.mockClear();
-    await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en" });
+    await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "test-user" });
     const withoutImage = createMock.mock.calls[0][0];
     expect(withoutImage.messages[0].content).toHaveLength(1);
   });
 
   it("falls back to the deterministic template when the response isn't valid JSON", async () => {
     createMock.mockResolvedValue({ content: [{ type: "text", text: "not json at all" }] });
-    const result = await generateCampaignDraft({ profile: PROFILE, goal: "leads", language: "en" });
+    const result = await generateCampaignDraft({ profile: PROFILE, goal: "leads", language: "en", userId: "test-user" });
     expect(result).toEqual(getFallbackDraft("leads", "restaurant", "en"));
   });
 
@@ -137,13 +164,13 @@ describe("generateCampaignDraft", () => {
     createMock.mockResolvedValue(
       textResponse({ budgets: [], primaryText: "x", headline: "x", cta: "x", audienceNote: "x" }),
     );
-    const result = await generateCampaignDraft({ profile: PROFILE, goal: "website", language: "es" });
+    const result = await generateCampaignDraft({ profile: PROFILE, goal: "website", language: "es", userId: "test-user" });
     expect(result).toEqual(getFallbackDraft("website", "restaurant", "es"));
   });
 
   it("falls back to the deterministic template when the API call throws", async () => {
     createMock.mockRejectedValue(new Error("network error"));
-    const result = await generateCampaignDraft({ profile: PROFILE, goal: "messages", language: "en" });
+    const result = await generateCampaignDraft({ profile: PROFILE, goal: "messages", language: "en", userId: "test-user" });
     expect(result).toEqual(getFallbackDraft("messages", "restaurant", "en"));
   });
 
@@ -151,7 +178,7 @@ describe("generateCampaignDraft", () => {
     createMock.mockResolvedValue({
       content: [{ type: "text", text: "```json\n" + JSON.stringify(VALID_DRAFT) + "\n```" }],
     });
-    const result = await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en" });
+    const result = await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "test-user" });
     expect(result).toEqual(VALID_DRAFT);
   });
 });
@@ -170,7 +197,7 @@ describe("CLAUDE_DRAFT_MODEL", () => {
     createMock.mockResolvedValue(textResponse(VALID_DRAFT));
 
     const mod = await import("../draftCopy");
-    await mod.generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en" });
+    await mod.generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "test-user" });
     expect(createMock.mock.calls[0][0].model).toBe("claude-haiku-4-5");
   });
 
@@ -182,7 +209,7 @@ describe("CLAUDE_DRAFT_MODEL", () => {
     createMock.mockResolvedValue(textResponse(VALID_DRAFT));
 
     const mod = await import("../draftCopy");
-    await mod.generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en" });
+    await mod.generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "test-user" });
     expect(createMock.mock.calls[0][0].model).toBe("claude-haiku-4-5-20251001");
   });
 });

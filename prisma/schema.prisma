@@ -303,6 +303,28 @@ model CampaignLaunch {
   @@index([userId, createdAt])
 }
 
+// Token usage for every Claude API call in the app (Phase 7's "log token
+// usage" guardrail - docs/CAMPAIGN_WIDGET_SPEC.md) - the main chat loop
+// (app/api/chat/route.ts) and the widget's draft call
+// (app/api/campaigns/draft/route.ts -> lib/draftCopy.ts). route is a short
+// tag for which call this was ("chat" / "campaign_draft") so savings from
+// the history-trimming/tool-result-truncation/tool-filtering guardrails can
+// be measured per feature over time, not just in aggregate. Written
+// fire-and-forget (see lib/usageLog.ts) - a logging failure must never
+// affect the response the user actually gets.
+model UsageLog {
+  id           String   @id @default(cuid())
+  userId       String
+  route        String
+  model        String
+  inputTokens  Int
+  outputTokens Int
+  createdAt    DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([route, createdAt])
+}
+
 model TermsAcceptance {
   id           String   @id @default(cuid())
   userId       String

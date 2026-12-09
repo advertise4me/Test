@@ -192,12 +192,56 @@ report alone:
   `filename` are unaffected): `{ kind, ref, filename, width, height, ratio,
   specStatus, warnings[] }`.
 
-## Phase 6 - Launch endpoint (not yet built)
+## Phase 6 - Launch endpoint
 
-Referenced by `CampaignWidget.tsx`'s stubbed `handleCreate` and
-`lib/businessProfile.ts`'s `saveLastCampaignDefaults` TODO: a real launch
-endpoint that calls `mcp-server/meta-client.ts` directly (no Claude
-involved - campaign *creation* moved out of the chat tool-use loop, see
-`app/api/chat/route.ts`'s own notes) to build the campaign/ad
-set/creative/ad from the widget's Review step, then calls
-`saveLastCampaignDefaults` so the next campaign prefills from it.
+Built - `POST /api/campaigns/launch` calls `mcp-server/meta-client.ts`
+directly (no Claude involved - campaign *creation* moved out of the chat
+tool-use loop, see `app/api/chat/route.ts`'s own notes) to build the
+campaign/ad set/creative/ad from the widget's Review step, then calls
+`saveLastCampaignDefaults` so the next campaign prefills from it. Backed by
+`CampaignLaunch` (`prisma/schema.prisma`) for idempotency/resume - see
+`lib/campaignLaunch.ts`.
+
+## Phase 7 - Token/cost guardrails for the rest of chat
+
+Everything in this section is about the regular conversational chat path
+(performance Q&A, follow-ups, etc.) only - never the widget/launch flow
+above, which already bypasses Claude almost entirely.
+
+- **History trimming** (`lib/chatHistory.ts`'s `trimChatHistory`) - chat
+  history sent to Claude on each turn is capped to the last 16 `ChatTurn`
+  entries (~8 user+assistant pairs). Anything older is folded into one
+  deterministic summary line ("Earlier in this conversation: ...") built
+  from the dropped turns' own text - no extra Claude call, so this can't
+  itself add the cost it's meant to save. The *full*, untrimmed history is
+  still what's stored in - and returned to the client as - `history`; only
+  what's actually sent to Claude is trimmed, per request.
+- **Tool-result truncation** (`lib/insightsTrimming.ts`'s
+  `trimInsightsResult`) - a `get_insights` result is re-serialized down to
+  the fields chat's own system prompt and `lib/kpiConfig.ts` actually read
+  (`cost_per_action_type`/`cpp` are dropped; nothing else reads them) and
+  capped at 50 rows (same default as `list_campaigns`/`list_ad_sets`/
+  `list_ads`'s own `limit`), with an `omitted_rows` count and a note when
+  rows are cut so Claude is never left assuming it saw the complete result.
+  Other read tools already cap their own row count via `limit`, so nothing
+  further is done for those.
+- **Tool filtering by intent** (`lib/chatToolFilter.ts`'s
+  `selectChatTools`) - a cheap keyword heuristic (same spirit as
+  `lib/campaignIntent.ts`), not an LLM call, picks the read-only tool
+  subset (`get_ad_account`/`list_campaigns`/`list_ad_sets`/`list_ads`/
+  `get_insights`) for a message that's unambiguously a performance/insights
+  question, and the full set - including the write tools chat still has
+  (`update_campaign`, `update_ad_set`, `update_ad_status`,
+  `migrate_campaign_budget_to_ad_sets`, `delete_or_archive_object` -
+  `create_*`/`launch_campaign` were already excluded from chat entirely in
+  Phase 1) - for anything else, including a short confirmation reply
+  ("yes", "go ahead") to a change Claude just proposed. Decided once per
+  message, not per tool-loop iteration.
+- **Usage logging** (`lib/usageLog.ts`'s `logUsage`, the `UsageLog` model
+  in `prisma/schema.prisma`) - every Claude API call in the app logs
+  `response.usage` (userId, route tag, model, input/output tokens):
+  the main chat loop (`app/api/chat/route.ts`, route `"chat"`) and the
+  Phase 4 draft call (`lib/draftCopy.ts`, route `"campaign_draft"`).
+  Fire-and-forget - never awaited, errors are swallowed (logged to the
+  server console only) so a logging failure can't affect the response the
+  user actually gets.

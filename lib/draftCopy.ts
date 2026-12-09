@@ -2,6 +2,7 @@ import "server-only";
 import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { getCampaignGoalPreset, getFallbackDraft, type CampaignGoal } from "@/lib/campaignPresets";
+import { logUsage } from "@/lib/usageLog";
 
 // The new-campaign widget's "one cheap Claude call for recommendations"
 // (new-campaign-widget spec, Phase 4): a single, isolated, no-tools,
@@ -47,6 +48,8 @@ export interface GenerateCampaignDraftInput {
   language: string;
   /** Base64 JPEG, already downscaled (see lib/downscaleImage.ts) - omit for no creative yet, or for video. */
   imageBase64?: string;
+  /** For UsageLog (Phase 7) - whose draft call this was. */
+  userId: string;
 }
 
 // Static per language, so it's a good prompt-caching candidate (cache_control
@@ -139,6 +142,14 @@ export async function generateCampaignDraft(input: GenerateCampaignDraftInput): 
       max_tokens: 400,
       system: [{ type: "text", text: systemPrompt, cache_control: { type: "ephemeral" } }],
       messages: [{ role: "user", content }],
+    });
+
+    logUsage({
+      userId: input.userId,
+      route: "campaign_draft",
+      model: MODEL,
+      inputTokens: response.usage?.input_tokens ?? 0,
+      outputTokens: response.usage?.output_tokens ?? 0,
     });
 
     const text = response.content
