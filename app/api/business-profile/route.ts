@@ -25,6 +25,12 @@ export async function GET() {
     websiteUrl: profile?.websiteUrl ?? null,
     phone: profile?.phone ?? null,
     city: profile?.city ?? null,
+    // Additive fields for the new-campaign widget (section 3) - not read by
+    // the /complete-profile form above, only by CampaignWidget's prefill.
+    category: profile?.category ?? null,
+    radiusMiles: profile?.radiusMiles ?? null,
+    defaultDailyBudgetCents: profile?.defaultDailyBudgetCents ?? null,
+    lastCampaignDefaults: profile?.lastCampaignDefaults ?? null,
   });
 }
 

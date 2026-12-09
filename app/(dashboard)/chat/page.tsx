@@ -59,6 +59,11 @@ function ChatPageInner() {
   // already been resolved, so a page re-render doesn't show it as pending
   // again and so the input stays blocked until it's done.
   const [uploadResolutions, setUploadResolutions] = useState<Record<number, UploadResolution>>({});
+  // Keyed by message index - which turns' inline CampaignWidget (shown for a
+  // ```campaign_form block, see lib/parseAssistantContent.ts) has been
+  // closed, so re-rendering history after a later turn doesn't pop it back
+  // open.
+  const [campaignWidgetClosed, setCampaignWidgetClosed] = useState<Record<number, boolean>>({});
   // image_hash -> a blob: URL for this browser session, so any ConfirmActionCard
   // or ```upload_confirmed marker referencing that hash can show a thumbnail.
   const [imageHashPreviews, setImageHashPreviews] = useState<Record<string, string>>({});
@@ -354,6 +359,12 @@ function ChatPageInner() {
                   <CreativeUploadCard
                     resolution={uploadResolutions[i]}
                     onResolve={(resolution) => handleUploadResolved(i, resolution)}
+                  />
+                )}
+                {parsed.campaignForm && !campaignWidgetClosed[i] && (
+                  <CampaignWidget
+                    initialData={parsed.campaignForm}
+                    onClose={() => setCampaignWidgetClosed((prev) => ({ ...prev, [i]: true }))}
                   />
                 )}
                 {isLastTurn &&

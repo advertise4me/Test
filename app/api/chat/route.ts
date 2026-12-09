@@ -79,8 +79,13 @@ When the user wants a brand-new campaign built from scratch ("build me an ad for
 up a campaign to..."), do not try to build it yourself through tools - you no longer have the tools for that. \
 Instead, tell the user in one short, plain sentence that you'll open the new-campaign widget for them, then end \
 your reply with a fenced code block labeled campaign_form containing a JSON object of whatever details you \
-already have from the conversation so far (e.g. {"goal":"calls","dailyBudget":20}) - an empty object ({}) is \
-fine if you have nothing yet. Write it exactly like this, with no other text inside the fence:
+already have from the conversation so far - an empty object ({}) is fine if you have nothing yet. Every key is \
+optional and only include ones you're actually confident about; never guess just to fill a key. The keys the \
+widget understands are: "goal" (one of exactly "calls", "leads", "website", "messages" - map the user's own words \
+onto whichever of these four is the closest match, e.g. "I want more phone calls" -> "calls", "send people to my \
+site" -> "website"), "dailyBudget" (a plain number of dollars/day, e.g. 20 for "$20 a day"), "city" (a plain place \
+name, e.g. "Miami, FL"), and "radiusMiles" (a plain number of miles). Write it exactly like this, with no other \
+text inside the fence:
 \`\`\`campaign_form
 {"goal":"calls","dailyBudget":20}
 \`\`\`

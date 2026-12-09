@@ -1,6 +1,16 @@
+import { isCampaignGoal, type CampaignGoal } from "@/lib/campaignPresets";
+
 export interface StepsSpec {
   title?: string;
   steps: string[];
+}
+
+/** Parsed ```campaign_form fenced block - whatever partial details Claude already gathered before handing off to the widget (new-campaign-widget spec, section 3). Every field is optional; an empty object is valid. */
+export interface CampaignFormSpec {
+  goal?: CampaignGoal;
+  dailyBudget?: number;
+  city?: string;
+  radiusMiles?: number;
 }
 
 export interface ConfirmActionSpendDetails {
@@ -65,6 +75,8 @@ export interface ParsedAssistantContent {
   confirmActions?: ConfirmAction[];
   /** True when the assistant called request_creative_upload this turn - the UI should show the inline upload control. */
   requestUpload?: boolean;
+  /** Present when the assistant handed off to the new-campaign widget (see the ```campaign_form fence in the chat system prompt). */
+  campaignForm?: CampaignFormSpec;
 }
 
 export function extractFencedBlock(source: string, language: string): { raw: string; body: string } | null {
@@ -145,6 +157,16 @@ function isConfirmActionArray(value: unknown): value is ConfirmAction[] {
   return Array.isArray(value) && value.length > 0 && value.every(isConfirmAction);
 }
 
+function isCampaignFormSpec(value: unknown): value is CampaignFormSpec {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  if (v.goal !== undefined && !isCampaignGoal(v.goal)) return false;
+  if (v.dailyBudget !== undefined && (typeof v.dailyBudget !== "number" || v.dailyBudget <= 0)) return false;
+  if (v.city !== undefined && typeof v.city !== "string") return false;
+  if (v.radiusMiles !== undefined && (typeof v.radiusMiles !== "number" || v.radiusMiles <= 0)) return false;
+  return true;
+}
+
 function isUploadConfirmed(value: unknown): value is UploadConfirmed {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
@@ -221,5 +243,19 @@ export function parseAssistantContent(raw: string): ParsedAssistantContent {
     requestUpload = true;
   }
 
-  return { text: text.trim(), suggestions, steps, confirmActions, requestUpload };
+  let campaignForm: CampaignFormSpec | undefined;
+  const campaignFormBlock = extractFencedBlock(text, "campaign_form");
+  if (campaignFormBlock) {
+    text = text.replace(campaignFormBlock.raw, "");
+    try {
+      const parsed = JSON.parse(campaignFormBlock.body);
+      if (isCampaignFormSpec(parsed)) {
+        campaignForm = parsed;
+      }
+    } catch {
+      // malformed - silently drop
+    }
+  }
+
+  return { text: text.trim(), suggestions, steps, confirmActions, requestUpload, campaignForm };
 }

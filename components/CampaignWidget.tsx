@@ -1,19 +1,184 @@
 "use client";
 
-import { X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, ChevronLeft, FileText, Globe, ImageUp, MessageCircle, Phone, X } from "lucide-react";
 import { dashboardIconStrokeWidth } from "@/lib/theme/dashboard";
+import {
+  CAMPAIGN_GOALS,
+  getBudgetSuggestions,
+  getCampaignGoalPreset,
+  isCampaignGoal,
+  type CampaignGoal,
+} from "@/lib/campaignPresets";
+import type { CampaignFormSpec } from "@/lib/parseAssistantContent";
 
-// Phase 1 placeholder only - proves the "New campaign" button opens an
-// inline widget with zero /api/chat call and zero MCP spawn. The real
-// 5-step guided widget (goal, location, budget, creative, review) is built
-// in a later phase; see AGENTS.md task notes / the new-campaign-widget spec.
-export default function CampaignWidget({ onClose }: { onClose: () => void }) {
+// The real 5-step guided widget (new-campaign-widget spec, section 3): Goal,
+// Where, Budget, Creative+copy, Review. Two pieces are deliberately stubbed
+// here, each with its own dedicated later phase:
+//  - Step 4's ad copy is typed by hand, not drafted by Claude (Phase 4).
+//  - Step 5's "Create" buttons show a stub message instead of calling a real
+//    launch endpoint (Phase 6) - nothing is ever sent to Meta from here yet.
+
+const GOAL_ICONS: Record<CampaignGoal, typeof Phone> = {
+  calls: Phone,
+  leads: FileText,
+  website: Globe,
+  messages: MessageCircle,
+};
+
+const STEP_LABELS = ["Goal", "Where", "Budget", "Creative", "Review"];
+const RADIUS_CHIPS = [5, 10, 15, 25, 50];
+// Keep in sync with app/api/media/upload/route.ts's own limit - see
+// CreativeUploadCard.tsx, which this mirrors for the same reason.
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+interface BusinessProfileDefaults {
+  businessName: string | null;
+  websiteUrl: string | null;
+  phone: string | null;
+  city: string | null;
+  category: string | null;
+  radiusMiles: number | null;
+  defaultDailyBudgetCents: number | null;
+  lastCampaignDefaults: Record<string, unknown> | null;
+}
+
+interface CampaignFormData {
+  goal: CampaignGoal | null;
+  city: string;
+  radiusMiles: number;
+  dailyBudget: number;
+  imageHash: string | null;
+  imagePreviewUrl: string | null;
+  headline: string;
+  primaryText: string;
+}
+
+export default function CampaignWidget({
+  onClose,
+  initialData,
+}: {
+  onClose: () => void;
+  /** Whatever the assistant already gathered before handing off - see the ```campaign_form fence in app/api/chat/route.ts's system prompt. Takes priority over any BusinessProfile/lastCampaignDefaults value for the same field. */
+  initialData?: CampaignFormSpec;
+}) {
+  const [step, setStep] = useState(0);
+  const [category, setCategory] = useState<string | null>(null);
+  const [form, setForm] = useState<CampaignFormData>({
+    goal: initialData?.goal ?? null,
+    city: initialData?.city ?? "",
+    radiusMiles: initialData?.radiusMiles ?? 10,
+    dailyBudget: initialData?.dailyBudget ?? 20,
+    imageHash: null,
+    imagePreviewUrl: null,
+    headline: "",
+    primaryText: "",
+  });
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [goLiveChecked, setGoLiveChecked] = useState(false);
+  const [stubMessage, setStubMessage] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Pre-fill from BusinessProfile + lastCampaignDefaults, but only for
+  // fields initialData didn't already supply - initialData is what the user
+  // just told Claude in this conversation, so it always wins.
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/business-profile")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: BusinessProfileDefaults | null) => {
+        if (cancelled || !data) return;
+        setCategory(data.category);
+        const last = data.lastCampaignDefaults ?? {};
+        const lastGoal = last.goal;
+        const lastCity = typeof last.city === "string" ? last.city : undefined;
+        const lastRadius = typeof last.radiusMiles === "number" ? last.radiusMiles : undefined;
+        const lastDailyBudget = typeof last.dailyBudget === "number" ? last.dailyBudget : undefined;
+
+        setForm((prev) => ({
+          ...prev,
+          goal: initialData?.goal ?? (isCampaignGoal(lastGoal) ? lastGoal : prev.goal),
+          city: initialData?.city ?? lastCity ?? data.city ?? prev.city,
+          radiusMiles: initialData?.radiusMiles ?? lastRadius ?? data.radiusMiles ?? prev.radiusMiles,
+          dailyBudget:
+            initialData?.dailyBudget ??
+            lastDailyBudget ??
+            (data.defaultDailyBudgetCents != null ? data.defaultDailyBudgetCents / 100 : prev.dailyBudget),
+        }));
+      })
+      .catch(() => {
+        // No profile yet (e.g. a brand-new user) - the hardcoded fallbacks above stand.
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Runs once on mount only - initialData is this widget instance's fixed seed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function handleImageFile(file: File) {
+    if (!file.type.startsWith("image/")) {
+      setUploadError("Please choose an image file (JPG, PNG, etc).");
+      return;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      setUploadError(
+        `That image is too large (max ${Math.round(MAX_IMAGE_BYTES / (1024 * 1024))}MB) - try a smaller file.`,
+      );
+      return;
+    }
+
+    setUploadError(null);
+    setUploading(true);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await fetch("/api/media/upload", { method: "POST", body: formData });
+      const data = await res.json();
+      if (!res.ok) {
+        setUploadError(data.error || "Could not upload this image.");
+        return;
+      }
+      if (data.kind !== "image") {
+        setUploadError("That didn't come back as an image - try a different file.");
+        return;
+      }
+      setForm((f) => ({ ...f, imageHash: data.ref as string, imagePreviewUrl: URL.createObjectURL(file) }));
+    } catch {
+      setUploadError("Network error - please try again.");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  function handleCreate(goLive: boolean) {
+    setStubMessage(
+      goLive
+        ? "Launch endpoint coming in Phase 6 - nothing was created and no money will be spent yet."
+        : "Launch endpoint coming in Phase 6 - nothing was created yet.",
+    );
+  }
+
+  const preset = form.goal ? getCampaignGoalPreset(form.goal) : null;
+  const budgetChips = getBudgetSuggestions(category);
+  const canNext =
+    step === 0
+      ? form.goal !== null
+      : step === 1
+        ? form.city.trim().length > 0
+        : step === 2
+          ? form.dailyBudget > 0
+          : step === 3
+            ? form.imageHash !== null && form.primaryText.trim().length > 0
+            : true;
+
   return (
     <div
       className="rounded-[var(--db-radius-card)] p-[var(--db-card-padding)] text-sm"
       style={{ border: "var(--db-border-width) solid var(--db-border)", background: "var(--db-surface)" }}
     >
-      <div className="flex items-center justify-between">
+      <div className="mb-3 flex items-center justify-between">
         <p className="font-medium" style={{ color: "var(--db-text-primary)" }}>
           New campaign
         </p>
@@ -27,10 +192,346 @@ export default function CampaignWidget({ onClose }: { onClose: () => void }) {
           <X size={16} strokeWidth={dashboardIconStrokeWidth} />
         </button>
       </div>
-      <p className="mt-1" style={{ color: "var(--db-text-secondary)" }}>
-        Campaign widget coming soon - this card will guide you through goal, location, budget, and creative in a
-        few quick taps, with nothing created until you review and confirm.
+
+      <div className="mb-4 flex items-center justify-center gap-1.5">
+        {STEP_LABELS.map((label, i) => (
+          <span
+            key={label}
+            aria-label={label}
+            className="h-1.5 rounded-full transition-all"
+            style={{ width: i === step ? 20 : 6, background: i <= step ? "var(--db-accent)" : "var(--db-border)" }}
+          />
+        ))}
+      </div>
+
+      <p className="mb-3 text-[13px] font-semibold uppercase tracking-wide" style={{ color: "var(--db-text-secondary)" }}>
+        {STEP_LABELS[step]}
       </p>
+
+      {step === 0 && (
+        <div className="grid grid-cols-2 gap-2">
+          {CAMPAIGN_GOALS.map((goalPreset) => {
+            const Icon = GOAL_ICONS[goalPreset.goal];
+            const selected = form.goal === goalPreset.goal;
+            return (
+              <button
+                key={goalPreset.goal}
+                type="button"
+                onClick={() => setForm((f) => ({ ...f, goal: goalPreset.goal }))}
+                className="flex flex-col items-center gap-2 rounded-[var(--db-radius-card)] p-4 text-sm font-medium"
+                style={{
+                  background: selected ? "var(--db-accent)" : "var(--db-surface-2)",
+                  color: selected ? "#ffffff" : "var(--db-text-primary)",
+                  border: "var(--db-border-width) solid var(--db-border)",
+                }}
+              >
+                <Icon size={20} strokeWidth={dashboardIconStrokeWidth} />
+                {goalPreset.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {step === 1 && (
+        <div className="space-y-4">
+          <div>
+            <label className="mb-1 block text-xs font-medium" style={{ color: "var(--db-text-secondary)" }}>
+              City
+            </label>
+            <input
+              value={form.city}
+              onChange={(e) => setForm((f) => ({ ...f, city: e.target.value }))}
+              placeholder="e.g. Miami, FL"
+              className="w-full rounded-[var(--db-radius-pill)] px-4 py-2.5 text-sm focus:outline-none"
+              style={{ background: "var(--db-bg)", border: "var(--db-border-width) solid var(--db-border)", color: "var(--db-text-primary)" }}
+            />
+          </div>
+          <div>
+            <label className="mb-2 block text-xs font-medium" style={{ color: "var(--db-text-secondary)" }}>
+              Radius
+            </label>
+            <div className="flex flex-wrap gap-2">
+              {RADIUS_CHIPS.map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  onClick={() => setForm((f) => ({ ...f, radiusMiles: r }))}
+                  className="rounded-[var(--db-radius-pill)] px-3 py-1.5 text-sm font-medium"
+                  style={{
+                    background: form.radiusMiles === r ? "var(--db-accent)" : "var(--db-surface-2)",
+                    color: form.radiusMiles === r ? "#ffffff" : "var(--db-text-primary)",
+                    border: "var(--db-border-width) solid var(--db-border)",
+                  }}
+                >
+                  {r} mi
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {step === 2 && (
+        <div className="space-y-3">
+          <p className="text-xs" style={{ color: "var(--db-text-secondary)" }}>
+            Suggested daily budgets{category ? ` for ${category}` : ""}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {budgetChips.map((amount) => (
+              <button
+                key={amount}
+                type="button"
+                onClick={() => setForm((f) => ({ ...f, dailyBudget: amount }))}
+                className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-semibold"
+                style={{
+                  background: form.dailyBudget === amount ? "var(--db-accent)" : "var(--db-surface-2)",
+                  color: form.dailyBudget === amount ? "#ffffff" : "var(--db-text-primary)",
+                  border: "var(--db-border-width) solid var(--db-border)",
+                }}
+              >
+                ${amount}/day
+              </button>
+            ))}
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium" style={{ color: "var(--db-text-secondary)" }}>
+              Or enter a custom amount
+            </label>
+            <div
+              className="flex items-center gap-1 rounded-[var(--db-radius-pill)] px-4 py-2.5"
+              style={{ background: "var(--db-bg)", border: "var(--db-border-width) solid var(--db-border)" }}
+            >
+              <span style={{ color: "var(--db-text-secondary)" }}>$</span>
+              <input
+                type="number"
+                min={1}
+                value={form.dailyBudget}
+                onChange={(e) => setForm((f) => ({ ...f, dailyBudget: Math.max(1, Number(e.target.value) || 1) }))}
+                className="w-full bg-transparent text-sm focus:outline-none"
+                style={{ color: "var(--db-text-primary)" }}
+              />
+              <span style={{ color: "var(--db-text-secondary)" }}>/day</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {step === 3 && (
+        <div className="space-y-4">
+          {form.imagePreviewUrl ? (
+            <div className="flex items-center gap-3 rounded-[var(--db-radius-card)] p-3" style={{ background: "var(--db-success-bg)" }}>
+              {/* eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset */}
+              <img src={form.imagePreviewUrl} alt="" className="h-14 w-14 shrink-0 rounded-lg object-cover" />
+              <div className="flex-1">
+                <p className="text-sm font-medium" style={{ color: "var(--db-success-text)" }}>
+                  ✅ Image uploaded
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setForm((f) => ({ ...f, imageHash: null, imagePreviewUrl: null }))}
+                  className="text-xs underline"
+                  style={{ color: "var(--db-success-text)" }}
+                >
+                  Replace
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                const file = e.dataTransfer.files?.[0];
+                if (file) void handleImageFile(file);
+              }}
+              className="flex flex-col items-center gap-2 rounded-[var(--db-radius-card)] px-4 py-6 text-center"
+              style={{ border: "var(--db-border-width) dashed var(--db-border)" }}
+            >
+              <ImageUp size={22} strokeWidth={dashboardIconStrokeWidth} color="var(--db-text-secondary)" />
+              <p className="text-sm font-medium" style={{ color: "var(--db-text-primary)" }}>
+                Upload your ad image
+              </p>
+              <p className="text-xs" style={{ color: "var(--db-text-secondary)" }}>
+                Drag and drop, or
+              </p>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={uploading}
+                className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                style={{ background: "var(--db-accent)" }}
+              >
+                {uploading ? "Uploading…" : "Choose image"}
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (file) void handleImageFile(file);
+                }}
+                className="hidden"
+              />
+            </div>
+          )}
+          {uploadError && (
+            <div
+              className="flex items-start gap-2 rounded-[var(--db-radius-pill)] p-2.5 text-xs"
+              style={{ background: "var(--db-danger-bg)", color: "var(--db-danger-text)" }}
+            >
+              <AlertTriangle size={14} strokeWidth={dashboardIconStrokeWidth} className="mt-0.5 shrink-0" />
+              <span>{uploadError}</span>
+            </div>
+          )}
+          <div>
+            <label className="mb-1 block text-xs font-medium" style={{ color: "var(--db-text-secondary)" }}>
+              Headline (optional)
+            </label>
+            <input
+              value={form.headline}
+              onChange={(e) => setForm((f) => ({ ...f, headline: e.target.value.slice(0, 40) }))}
+              placeholder="e.g. Fast, friendly service"
+              maxLength={40}
+              className="w-full rounded-[var(--db-radius-pill)] px-4 py-2.5 text-sm focus:outline-none"
+              style={{ background: "var(--db-bg)", border: "var(--db-border-width) solid var(--db-border)", color: "var(--db-text-primary)" }}
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium" style={{ color: "var(--db-text-secondary)" }}>
+              Ad copy
+            </label>
+            <textarea
+              value={form.primaryText}
+              onChange={(e) => setForm((f) => ({ ...f, primaryText: e.target.value.slice(0, 300) }))}
+              placeholder="What should the ad say?"
+              rows={3}
+              className="w-full rounded-[var(--db-radius-card)] px-4 py-2.5 text-sm focus:outline-none"
+              style={{ background: "var(--db-bg)", border: "var(--db-border-width) solid var(--db-border)", color: "var(--db-text-primary)" }}
+            />
+          </div>
+        </div>
+      )}
+
+      {step === 4 && (
+        <div className="space-y-4">
+          <dl className="space-y-2 rounded-[var(--db-radius-card)] p-4 text-sm" style={{ background: "var(--db-surface-2)" }}>
+            <div className="flex justify-between gap-3">
+              <dt style={{ color: "var(--db-text-secondary)" }}>Goal</dt>
+              <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+                {preset?.label ?? "—"}
+              </dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt style={{ color: "var(--db-text-secondary)" }}>Where</dt>
+              <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+                {form.city || "—"} · {form.radiusMiles} mi
+              </dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt style={{ color: "var(--db-text-secondary)" }}>Budget</dt>
+              <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+                ${form.dailyBudget}/day
+              </dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt style={{ color: "var(--db-text-secondary)" }}>Creative</dt>
+              <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+                {form.headline || form.primaryText.slice(0, 30) || "—"}
+              </dd>
+            </div>
+          </dl>
+
+          {form.imagePreviewUrl && (
+            // eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset
+            <img src={form.imagePreviewUrl} alt="" className="h-28 w-full rounded-[var(--db-radius-card)] object-cover" />
+          )}
+
+          <p className="text-sm" style={{ color: "var(--db-text-secondary)" }}>
+            This will create a {preset ? preset.label.toLowerCase() : "new"} campaign targeting{" "}
+            {form.city || "your area"} (within {form.radiusMiles} miles), spending ${form.dailyBudget}/day.
+          </p>
+
+          <label className="flex items-start gap-2 text-xs" style={{ color: "var(--db-text-secondary)" }}>
+            <input
+              type="checkbox"
+              checked={goLiveChecked}
+              onChange={(e) => setGoLiveChecked(e.target.checked)}
+              className="mt-0.5"
+            />
+            I understand that going live now will start spending money on my Meta ad account immediately.
+          </label>
+
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => handleCreate(false)}
+              className="rounded-[var(--db-radius-pill)] px-4 py-2.5 text-sm font-semibold text-white"
+              style={{ background: "var(--db-accent)" }}
+            >
+              Create (paused)
+            </button>
+            <button
+              type="button"
+              disabled={!goLiveChecked}
+              onClick={() => handleCreate(true)}
+              className="rounded-[var(--db-radius-pill)] px-4 py-2.5 text-sm font-medium disabled:opacity-50"
+              style={{ background: "var(--db-surface-2)", color: "var(--db-text-primary)", border: "var(--db-border-width) solid var(--db-border)" }}
+            >
+              Create and go live now
+            </button>
+          </div>
+
+          {stubMessage && (
+            <div
+              className="flex items-start gap-2 rounded-[var(--db-radius-pill)] p-3 text-xs"
+              style={{ background: "var(--db-warning-bg)", color: "var(--db-warning-text)" }}
+            >
+              <AlertTriangle size={14} strokeWidth={dashboardIconStrokeWidth} className="mt-0.5 shrink-0" />
+              <span>{stubMessage}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {step < 4 && (
+        <div className="mt-4 flex items-center justify-between">
+          <button
+            type="button"
+            onClick={() => setStep((s) => Math.max(0, s - 1))}
+            disabled={step === 0}
+            className="flex items-center gap-1 rounded-[var(--db-radius-pill)] px-3 py-2 text-sm font-medium disabled:opacity-0"
+            style={{ color: "var(--db-text-secondary)" }}
+          >
+            <ChevronLeft size={16} strokeWidth={dashboardIconStrokeWidth} />
+            Back
+          </button>
+          <button
+            type="button"
+            onClick={() => setStep((s) => Math.min(4, s + 1))}
+            disabled={!canNext}
+            className="rounded-[var(--db-radius-pill)] px-5 py-2 text-sm font-semibold text-white disabled:opacity-50"
+            style={{ background: "var(--db-accent)" }}
+          >
+            Next
+          </button>
+        </div>
+      )}
+      {step === 4 && (
+        <div className="mt-4">
+          <button
+            type="button"
+            onClick={() => setStep(3)}
+            className="flex items-center gap-1 rounded-[var(--db-radius-pill)] px-3 py-2 text-sm font-medium"
+            style={{ color: "var(--db-text-secondary)" }}
+          >
+            <ChevronLeft size={16} strokeWidth={dashboardIconStrokeWidth} />
+            Back
+          </button>
+        </div>
+      )}
     </div>
   );
 }
