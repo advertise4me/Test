@@ -1,0 +1,110 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const { findUnique, create, upsert } = vi.hoisted(() => ({
+  findUnique: vi.fn(),
+  create: vi.fn(),
+  upsert: vi.fn(),
+}));
+
+vi.mock("@/lib/db", () => ({
+  prisma: {
+    businessProfile: { findUnique, create, upsert },
+  },
+}));
+
+import {
+  confirmBusinessProfile,
+  defaultBusinessName,
+  saveLastCampaignDefaults,
+  seedBusinessProfileIfMissing,
+} from "../businessProfile";
+
+// Data-layer functions behind the campaign widget's BusinessProfile
+// (new-campaign-widget spec, section 2). The Prisma client itself is
+// mocked (see vitest.config.ts's scoping note - this project's test suite
+// doesn't run against a real database), so these assert the right Prisma
+// calls are made, not actual persistence.
+describe("defaultBusinessName", () => {
+  it("prefers the Facebook Page name", () => {
+    expect(defaultBusinessName("Joe's Pizza", "Joe's Pizza LLC Ad Account")).toBe("Joe's Pizza");
+  });
+
+  it("falls back to the ad account name when there's no Page yet", () => {
+    expect(defaultBusinessName(null, "Joe's Pizza LLC Ad Account")).toBe("Joe's Pizza LLC Ad Account");
+  });
+
+  it("trims whitespace-only values and falls back", () => {
+    expect(defaultBusinessName("   ", "Joe's Pizza LLC Ad Account")).toBe("Joe's Pizza LLC Ad Account");
+  });
+
+  it("is null when neither is available", () => {
+    expect(defaultBusinessName(null, null)).toBeNull();
+  });
+});
+
+describe("seedBusinessProfileIfMissing", () => {
+  beforeEach(() => {
+    findUnique.mockReset();
+    create.mockReset();
+  });
+
+  it("creates a profile seeded with the default business name when the user has none yet", async () => {
+    findUnique.mockResolvedValue(null);
+    await seedBusinessProfileIfMissing("user_1", { businessName: "Joe's Pizza" });
+
+    expect(findUnique).toHaveBeenCalledWith({ where: { userId: "user_1" } });
+    expect(create).toHaveBeenCalledWith({ data: { userId: "user_1", businessName: "Joe's Pizza" } });
+  });
+
+  it("is a no-op if the user already has a profile, so edited details are never clobbered", async () => {
+    findUnique.mockResolvedValue({ id: "bp_1", userId: "user_1" });
+    await seedBusinessProfileIfMissing("user_1", { businessName: "Some other name" });
+
+    expect(create).not.toHaveBeenCalled();
+  });
+});
+
+describe("confirmBusinessProfile", () => {
+  beforeEach(() => {
+    upsert.mockReset();
+  });
+
+  it("upserts the confirmed fields and sets profileConfirmedAt", async () => {
+    upsert.mockResolvedValue({ id: "bp_1" });
+    await confirmBusinessProfile("user_1", {
+      businessName: "Joe's Pizza",
+      websiteUrl: "https://joespizza.example",
+      phone: "555-555-5555",
+      city: "Springfield",
+    });
+
+    expect(upsert).toHaveBeenCalledTimes(1);
+    const call = upsert.mock.calls[0][0];
+    expect(call.where).toEqual({ userId: "user_1" });
+    expect(call.create.businessName).toBe("Joe's Pizza");
+    expect(call.update.businessName).toBe("Joe's Pizza");
+    expect(call.create.profileConfirmedAt).toBeInstanceOf(Date);
+    expect(call.update.profileConfirmedAt).toBeInstanceOf(Date);
+  });
+});
+
+describe("saveLastCampaignDefaults", () => {
+  beforeEach(() => {
+    upsert.mockReset();
+  });
+
+  // TODO: call this from the launch endpoint once it exists (Phase 6) -
+  // this just proves the data-layer helper itself persists correctly.
+  it("upserts lastCampaignDefaults for the user", async () => {
+    upsert.mockResolvedValue({ id: "bp_1" });
+    const defaults = { goal: "leads", budgetCents: 2000, radiusMiles: 10 };
+
+    await saveLastCampaignDefaults("user_1", defaults);
+
+    expect(upsert).toHaveBeenCalledWith({
+      where: { userId: "user_1" },
+      create: { userId: "user_1", lastCampaignDefaults: defaults },
+      update: { lastCampaignDefaults: defaults },
+    });
+  });
+});

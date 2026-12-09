@@ -24,6 +24,17 @@ export default async function DashboardLayout({ children }: { children: React.Re
     if (!latestAcceptance || latestAcceptance.termsVersion !== getCurrentTermsVersion()) {
       redirect("/accept-terms");
     }
+
+    // One-time business-profile follow-up (new-campaign-widget spec,
+    // section 2): once an admin has assigned this user an ad account, send
+    // them to confirm/edit the seeded business details exactly once, before
+    // they reach the dashboard. A user with no assignment yet still has no
+    // BusinessProfile row (see app/api/admin/ad-accounts/assignment/route.ts),
+    // so this never fires for the "account is being set up" waiting state.
+    const profile = await prisma.businessProfile.findUnique({ where: { userId } });
+    if (profile && !profile.profileConfirmedAt) {
+      redirect("/complete-profile");
+    }
   }
 
   return <DashboardShell>{children}</DashboardShell>;

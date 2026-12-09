@@ -26,6 +26,10 @@ model User {
   // lib/adAccountAccess.ts for how the app currently picks which one to use.
   adAccountAssignments AdAccountAssignment[]
 
+  // Campaign-widget business details (new-campaign-widget spec, section 2) -
+  // see BusinessProfile below.
+  businessProfile BusinessProfile?
+
   // --- Settings (Phase 5a) --------------------------------------------
   fullName        String?
   businessName    String?
@@ -113,6 +117,46 @@ model AdAccountAssignment {
   assignedBy    String?
 
   @@index([userId])
+}
+
+// Campaign-widget defaults for a client's business (new-campaign-widget spec,
+// section 2) - one per user. Deliberately doesn't repeat the Facebook Page
+// id/name: that's already on AdAccountAssignment (pageId/pageName, assigned
+// by the admin - see lib/adAccountAccess.ts), so the widget reads it from
+// there instead of caching a second copy here that could drift out of sync.
+//
+// Seeded once, with just businessName defaulted from the admin's assignment
+// (see app/api/admin/ad-accounts/assignment/route.ts), the first time an
+// admin assigns this user an ad account - "connect time" in the current
+// admin-assigns-the-account architecture (Phase C removed the old
+// self-serve OAuth connect flow; see AGENTS.md and
+// components/dashboard/NoAccountAssignedCard.tsx). profileConfirmedAt is
+// null until the user has gone through the one-time follow-up screen
+// (app/(dashboard)/layout.tsx's gate -> /complete-profile) to confirm or
+// edit those seeded defaults; every other field stays null until then.
+model BusinessProfile {
+  id                      String    @id @default(cuid())
+  userId                  String    @unique
+  user                    User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  businessName            String?
+  category                String?
+  websiteUrl              String?
+  phone                   String?
+  city                    String?
+  radiusMiles             Float?
+  // "en" | "es" - independent of User.language (Settings 6.1): that one is
+  // the dashboard's display language, this is the language campaign copy
+  // should be generated in, and the two can differ for a bilingual client.
+  language                String    @default("en")
+  defaultDailyBudgetCents Int?
+  // Snapshot of the widget's last successful campaign (goal, location,
+  // budget, etc.) used to prefill the next one - see
+  // lib/businessProfile.ts's saveLastCampaignDefaults. Shape is defined by
+  // the launch endpoint (Phase 6), not here.
+  lastCampaignDefaults    Json?
+  profileConfirmedAt      DateTime?
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
 }
 
 // One connected Meta ad account per user. The access token is encrypted at

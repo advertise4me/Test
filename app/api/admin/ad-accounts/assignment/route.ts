@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { AdminAccessError, requireAdminUserId } from "@/lib/admin";
 import { normalizeAdAccountId } from "@/mcp-server/meta-client";
+import { defaultBusinessName, seedBusinessProfileIfMissing } from "@/lib/businessProfile";
 
 // Creates/updates an AdAccountAssignment row. userEmail present -> assign
 // (or reassign, if the row already belongs to someone else); userEmail null
@@ -84,6 +85,16 @@ export async function POST(req: NextRequest) {
       assignedBy: adminUserId,
       assignedAt: new Date(),
     },
+  });
+
+  // "Connect time" for the campaign widget's BusinessProfile (new-campaign-
+  // widget spec, section 2) - this admin assignment is the closest thing
+  // this app has to a connect flow now (Phase C removed the old self-serve
+  // OAuth one). A no-op if the user already has a profile, so reassigning
+  // an existing client's account never overwrites business details they've
+  // already confirmed/edited.
+  await seedBusinessProfileIfMissing(targetUser.id, {
+    businessName: defaultBusinessName(cachedPageName ?? null, cachedName),
   });
 
   return NextResponse.json({ ok: true, assignedToEmail: targetUser.email });
