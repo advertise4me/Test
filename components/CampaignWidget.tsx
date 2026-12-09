@@ -8,16 +8,25 @@ import {
   getBudgetSuggestions,
   getCampaignGoalPreset,
   isCampaignGoal,
+  type BudgetSuggestion,
+  type CampaignDraftTemplate,
   type CampaignGoal,
 } from "@/lib/campaignPresets";
 import type { CampaignFormSpec } from "@/lib/parseAssistantContent";
 
 // The real 5-step guided widget (new-campaign-widget spec, section 3): Goal,
-// Where, Budget, Creative+copy, Review. Two pieces are deliberately stubbed
-// here, each with its own dedicated later phase:
-//  - Step 4's ad copy is typed by hand, not drafted by Claude (Phase 4).
+// Where, Budget, Creative+copy, Review. One piece is deliberately stubbed
+// here, with its own dedicated later phase:
 //  - Step 5's "Create" buttons show a stub message instead of calling a real
 //    launch endpoint (Phase 6) - nothing is ever sent to Meta from here yet.
+//
+// Step 3's budget chips and step 4's ad copy are now drafted by one cheap
+// Claude call each (Phase 4, POST /api/campaigns/draft - see
+// lib/draftCopy.ts) - called once reaching the Budget step, and again with
+// the chosen creative once an image is picked so the copy matches it. Both
+// calls fall back to the deterministic rule-based chips/template from
+// lib/campaignPresets.ts if the draft call fails or is slow, so the widget
+// never blocks on it.
 
 const GOAL_ICONS: Record<CampaignGoal, typeof Phone> = {
   calls: Phone,
@@ -79,6 +88,53 @@ export default function CampaignWidget({
   const [goLiveChecked, setGoLiveChecked] = useState(false);
   const [stubMessage, setStubMessage] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // AI-drafted budgets + copy (Phase 4). draftBudgets stays null until the
+  // first /api/campaigns/draft response lands, so the Budget step shows the
+  // plain rule-based chips (getBudgetSuggestions) until then or if it never
+  // resolves. draftExtras holds fields the draft returns but this widget
+  // doesn't yet have dedicated inputs for.
+  const [draftBudgets, setDraftBudgets] = useState<BudgetSuggestion[] | null>(null);
+  const [draftExtras, setDraftExtras] = useState<{ cta: string; audienceNote: string } | null>(null);
+  const draftFetchedRef = useRef(false);
+  // Tracks the last AI-suggested headline/body so a second draft call (once
+  // a creative is picked) can refresh them without clobbering anything the
+  // user has since typed themselves.
+  const lastAiHeadlineRef = useRef("");
+  const lastAiPrimaryTextRef = useRef("");
+
+  async function requestDraft(goal: CampaignGoal, imageFile?: File) {
+    try {
+      const body = new FormData();
+      body.append("goal", goal);
+      if (imageFile) body.append("image", imageFile);
+      const res = await fetch("/api/campaigns/draft", { method: "POST", body });
+      if (!res.ok) return;
+      const data = (await res.json()) as CampaignDraftTemplate;
+      if (!Array.isArray(data.budgets) || typeof data.primaryText !== "string") return;
+
+      setDraftBudgets(data.budgets);
+      setDraftExtras({ cta: data.cta, audienceNote: data.audienceNote });
+      setForm((f) => ({
+        ...f,
+        headline: f.headline === "" || f.headline === lastAiHeadlineRef.current ? data.headline : f.headline,
+        primaryText:
+          f.primaryText === "" || f.primaryText === lastAiPrimaryTextRef.current ? data.primaryText : f.primaryText,
+      }));
+      lastAiHeadlineRef.current = data.headline;
+      lastAiPrimaryTextRef.current = data.primaryText;
+    } catch {
+      // Network error - keep whatever chips/copy are already showing.
+    }
+  }
+
+  // Fires once, the first time the widget reaches the Budget step.
+  useEffect(() => {
+    if (step === 2 && form.goal && !draftFetchedRef.current) {
+      draftFetchedRef.current = true;
+      void requestDraft(form.goal);
+    }
+  }, [step, form.goal]);
 
   // Pre-fill from BusinessProfile + lastCampaignDefaults, but only for
   // fields initialData didn't already supply - initialData is what the user
@@ -145,6 +201,10 @@ export default function CampaignWidget({
         return;
       }
       setForm((f) => ({ ...f, imageHash: data.ref as string, imagePreviewUrl: URL.createObjectURL(file) }));
+      // Re-draft the copy to match the chosen creative (one vision-capable
+      // call) - skipped above for video since handleImageFile only accepts
+      // images in the first place.
+      if (form.goal) void requestDraft(form.goal, file);
     } catch {
       setUploadError("Network error - please try again.");
     } finally {
@@ -161,7 +221,8 @@ export default function CampaignWidget({
   }
 
   const preset = form.goal ? getCampaignGoalPreset(form.goal) : null;
-  const budgetChips = getBudgetSuggestions(category);
+  const budgetChips: BudgetSuggestion[] =
+    draftBudgets ?? getBudgetSuggestions(category).map((amount) => ({ label: `$${amount}/day`, dailyUsd: amount, why: "" }));
   const canNext =
     step === 0
       ? form.goal !== null
@@ -278,19 +339,20 @@ export default function CampaignWidget({
             Suggested daily budgets{category ? ` for ${category}` : ""}
           </p>
           <div className="flex flex-wrap gap-2">
-            {budgetChips.map((amount) => (
+            {budgetChips.map((chip) => (
               <button
-                key={amount}
+                key={chip.label}
                 type="button"
-                onClick={() => setForm((f) => ({ ...f, dailyBudget: amount }))}
+                title={chip.why || undefined}
+                onClick={() => setForm((f) => ({ ...f, dailyBudget: chip.dailyUsd }))}
                 className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-semibold"
                 style={{
-                  background: form.dailyBudget === amount ? "var(--db-accent)" : "var(--db-surface-2)",
-                  color: form.dailyBudget === amount ? "#ffffff" : "var(--db-text-primary)",
+                  background: form.dailyBudget === chip.dailyUsd ? "var(--db-accent)" : "var(--db-surface-2)",
+                  color: form.dailyBudget === chip.dailyUsd ? "#ffffff" : "var(--db-text-primary)",
                   border: "var(--db-border-width) solid var(--db-border)",
                 }}
               >
-                ${amount}/day
+                {chip.label}
               </button>
             ))}
           </div>
@@ -412,6 +474,11 @@ export default function CampaignWidget({
               style={{ background: "var(--db-bg)", border: "var(--db-border-width) solid var(--db-border)", color: "var(--db-text-primary)" }}
             />
           </div>
+          {draftExtras && (
+            <p className="text-xs" style={{ color: "var(--db-text-secondary)" }}>
+              {draftExtras.audienceNote}
+            </p>
+          )}
         </div>
       )}
 

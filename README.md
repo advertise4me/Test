@@ -67,9 +67,11 @@ Required env vars (see `.env.example`):
 - `ANTHROPIC_API_KEY` - from the [Anthropic Console](https://console.anthropic.com/settings/keys).
 - `SESSION_SECRET` - random string, 32+ characters (`openssl rand -base64 32`).
 
-Optional: `CLAUDE_MODEL` (defaults to `claude-opus-5`), `META_GRAPH_API_VERSION`
-(defaults to `v22.0`), `ANTHROPIC_WORKSPACE_ID` (only if your Anthropic key is
-org-wide rather than workspace-scoped).
+Optional: `CLAUDE_MODEL` (defaults to `claude-opus-5`), `CLAUDE_DRAFT_MODEL`
+(the new-campaign widget's budget/ad-copy draft call, defaults to
+`claude-haiku-4-5`), `META_GRAPH_API_VERSION` (defaults to `v22.0`),
+`ANTHROPIC_WORKSPACE_ID` (only if your Anthropic key is org-wide rather than
+workspace-scoped).
 
 ## Connecting a Meta ad account (MVP shortcut)
 

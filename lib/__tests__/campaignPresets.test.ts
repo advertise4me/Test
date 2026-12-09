@@ -3,6 +3,7 @@ import {
   CAMPAIGN_GOALS,
   getBudgetSuggestions,
   getCampaignGoalPreset,
+  getFallbackDraft,
   isCampaignGoal,
 } from "@/lib/campaignPresets";
 
@@ -81,5 +82,40 @@ describe("getBudgetSuggestions", () => {
     expect(getBudgetSuggestions("")).toEqual(fallback);
     expect(getBudgetSuggestions("   ")).toEqual(fallback);
     expect(getBudgetSuggestions("some made-up category")).toEqual(fallback);
+  });
+});
+
+describe("getFallbackDraft", () => {
+  it("builds budgets from the category's chip set, in English by default", () => {
+    const draft = getFallbackDraft("calls", "restaurant", "en");
+    expect(draft.budgets.map((b) => b.dailyUsd)).toEqual([15, 25, 40]);
+    expect(draft.budgets.every((b) => b.label.includes("/day"))).toBe(true);
+    expect(draft.budgets.every((b) => b.why.length > 0)).toBe(true);
+    expect(draft.headline.length).toBeGreaterThan(0);
+    expect(draft.primaryText.length).toBeGreaterThan(0);
+    expect(draft.cta.length).toBeGreaterThan(0);
+    expect(draft.audienceNote.length).toBeGreaterThan(0);
+  });
+
+  it("drafts in Spanish when language is es", () => {
+    const en = getFallbackDraft("leads", null, "en");
+    const es = getFallbackDraft("leads", null, "es");
+    expect(es.headline).not.toBe(en.headline);
+    expect(es.primaryText).not.toBe(en.primaryText);
+  });
+
+  it("gives every goal its own distinct copy in both languages", () => {
+    for (const language of ["en", "es"] as const) {
+      const headlines = new Set(
+        (["calls", "leads", "website", "messages"] as const).map((goal) => getFallbackDraft(goal, null, language).headline),
+      );
+      expect(headlines.size).toBe(4);
+    }
+  });
+
+  it("falls back to the default chip set for an unknown/missing category", () => {
+    expect(getFallbackDraft("website", null, "en").budgets.map((b) => b.dailyUsd)).toEqual(
+      getBudgetSuggestions(null),
+    );
   });
 });

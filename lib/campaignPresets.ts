@@ -112,3 +112,104 @@ export function getBudgetSuggestions(category: string | null | undefined): numbe
   const key = category.trim().toLowerCase();
   return BUDGET_CHIPS_BY_CATEGORY[key] ?? DEFAULT_BUDGET_CHIPS;
 }
+
+// --- AI-drafted copy fallback (Phase 4) -------------------------------------
+// lib/draftCopy.ts calls generateCampaignDraft, which hits Claude for budget
+// suggestions + ad copy and falls back to this deterministic template -
+// same shape either way - whenever there's no API key, the call fails, or
+// the response doesn't pass zod validation. Keeps the widget always usable.
+
+export interface BudgetSuggestion {
+  label: string;
+  dailyUsd: number;
+  why: string;
+}
+
+export interface CampaignDraftTemplate {
+  budgets: BudgetSuggestion[];
+  primaryText: string;
+  headline: string;
+  cta: string;
+  audienceNote: string;
+}
+
+const FALLBACK_COPY_EN: Record<CampaignGoal, Omit<CampaignDraftTemplate, "budgets">> = {
+  calls: {
+    headline: "Call us today",
+    primaryText: "Ready to get started? Give us a call - we're here to help and happy to answer any questions.",
+    cta: "Call Now",
+    audienceNote: "Shown to people nearby who are likely looking for a business like yours.",
+  },
+  leads: {
+    headline: "Get a free quote",
+    primaryText: "Tell us a bit about what you need and we'll get back to you quickly with a free quote.",
+    cta: "Sign Up",
+    audienceNote: "Shown to people nearby who are likely to want to get in touch.",
+  },
+  website: {
+    headline: "See what we offer",
+    primaryText: "Take a look at what we offer and find out why customers keep coming back.",
+    cta: "Learn More",
+    audienceNote: "Shown to people nearby who are likely to click through to your site.",
+  },
+  messages: {
+    headline: "Message us anytime",
+    primaryText: "Have a question? Send us a message and we'll get back to you as soon as we can.",
+    cta: "Send Message",
+    audienceNote: "Shown to people nearby who are likely to want to chat before deciding.",
+  },
+};
+
+const FALLBACK_COPY_ES: Record<CampaignGoal, Omit<CampaignDraftTemplate, "budgets">> = {
+  calls: {
+    headline: "Llámanos hoy",
+    primaryText: "¿Listo para empezar? Llámanos - estamos aquí para ayudarte y responder tus preguntas.",
+    cta: "Llamar ahora",
+    audienceNote: "Se muestra a personas cercanas que probablemente buscan un negocio como el tuyo.",
+  },
+  leads: {
+    headline: "Obtén una cotización gratis",
+    primaryText: "Cuéntanos qué necesitas y te responderemos pronto con una cotización gratuita.",
+    cta: "Registrarse",
+    audienceNote: "Se muestra a personas cercanas que probablemente quieran contactarte.",
+  },
+  website: {
+    headline: "Conoce lo que ofrecemos",
+    primaryText: "Descubre lo que ofrecemos y por qué nuestros clientes siguen regresando.",
+    cta: "Más información",
+    audienceNote: "Se muestra a personas cercanas que probablemente visiten tu sitio web.",
+  },
+  messages: {
+    headline: "Escríbenos cuando quieras",
+    primaryText: "¿Tienes alguna pregunta? Envíanos un mensaje y te responderemos lo antes posible.",
+    cta: "Enviar mensaje",
+    audienceNote: "Se muestra a personas cercanas que probablemente quieran escribir antes de decidir.",
+  },
+};
+
+/**
+ * Deterministic budgets + ad copy for a goal/category/language, used as the
+ * draft endpoint's fallback (and its initial result if there's no
+ * ANTHROPIC_API_KEY at all). Pure - no network, no database.
+ */
+export function getFallbackDraft(
+  goal: CampaignGoal,
+  category: string | null | undefined,
+  language: string,
+): CampaignDraftTemplate {
+  const copy = language === "es" ? FALLBACK_COPY_ES[goal] : FALLBACK_COPY_EN[goal];
+  const why =
+    language === "es"
+      ? category
+        ? `Típico para negocios de ${category}.`
+        : "Un punto de partida razonable mientras pruebas la campaña."
+      : category
+        ? `Typical for ${category} businesses.`
+        : "A reasonable starting point while you test the campaign.";
+  const budgets = getBudgetSuggestions(category).map((amount) => ({
+    label: `$${amount}/day`,
+    dailyUsd: amount,
+    why,
+  }));
+  return { budgets, ...copy };
+}
