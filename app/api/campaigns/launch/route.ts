@@ -86,8 +86,8 @@ export async function POST(req: NextRequest) {
   const bundle = buildLaunchBundleInput(
     {
       goal: payload.goal,
-      city: payload.city,
-      radiusMiles: payload.radiusMiles,
+      location: payload.location,
+      locationLabel: payload.locationLabel,
       dailyBudget: payload.dailyBudget,
       mediaKind: payload.mediaKind,
       mediaRef: payload.mediaRef,
@@ -136,8 +136,8 @@ export async function POST(req: NextRequest) {
   if (!outcome.repeat) {
     await saveLastCampaignDefaults(userId, {
       goal: payload.goal,
-      city: payload.city,
-      radiusMiles: payload.radiusMiles,
+      location: payload.location,
+      locationLabel: payload.locationLabel,
       dailyBudget: payload.dailyBudget,
     }).catch((error) => {
       console.error("campaigns/launch: failed to save last campaign defaults", error);

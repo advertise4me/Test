@@ -1,20 +1,23 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { findUnique, create, upsert } = vi.hoisted(() => ({
+const { findUnique, create, upsert, update } = vi.hoisted(() => ({
   findUnique: vi.fn(),
   create: vi.fn(),
   upsert: vi.fn(),
+  update: vi.fn(),
 }));
 
 vi.mock("@/lib/db", () => ({
   prisma: {
-    businessProfile: { findUnique, create, upsert },
+    businessProfile: { findUnique, create, upsert, update },
   },
 }));
 
 import {
+  cacheGeoSuggestion,
   confirmBusinessProfile,
   defaultBusinessName,
+  readCachedGeoSuggestion,
   saveLastCampaignDefaults,
   seedBusinessProfileIfMissing,
 } from "../businessProfile";
@@ -85,6 +88,50 @@ describe("confirmBusinessProfile", () => {
     expect(call.update.businessName).toBe("Joe's Pizza");
     expect(call.create.profileConfirmedAt).toBeInstanceOf(Date);
     expect(call.update.profileConfirmedAt).toBeInstanceOf(Date);
+  });
+});
+
+describe("readCachedGeoSuggestion", () => {
+  const SUGGESTION = {
+    country: { key: "US", name: "United States" },
+    region: { key: "3847", name: "Florida" },
+    city: { key: "2418779", name: "Miami" },
+  };
+
+  it("returns the cached suggestion when it matches the profile's current city", () => {
+    const profile = { city: "Miami, FL", geoSuggestionCache: { forCity: "Miami, FL", ...SUGGESTION } };
+    expect(readCachedGeoSuggestion(profile)).toEqual(SUGGESTION);
+  });
+
+  it("returns null when the cache was resolved for a different city (stale)", () => {
+    const profile = { city: "Orlando, FL", geoSuggestionCache: { forCity: "Miami, FL", ...SUGGESTION } };
+    expect(readCachedGeoSuggestion(profile)).toBeNull();
+  });
+
+  it("returns null when there's no cache yet", () => {
+    expect(readCachedGeoSuggestion({ city: "Miami, FL", geoSuggestionCache: null })).toBeNull();
+  });
+});
+
+describe("cacheGeoSuggestion", () => {
+  beforeEach(() => {
+    update.mockReset();
+  });
+
+  it("stores the suggestion tagged with the city it was resolved from", async () => {
+    update.mockResolvedValue({ id: "bp_1" });
+    const suggestion = {
+      country: { key: "US", name: "United States" },
+      region: { key: "3847", name: "Florida" },
+      city: { key: "2418779", name: "Miami" },
+    };
+
+    await cacheGeoSuggestion("user_1", "Miami, FL", suggestion);
+
+    expect(update).toHaveBeenCalledWith({
+      where: { userId: "user_1" },
+      data: { geoSuggestionCache: { forCity: "Miami, FL", ...suggestion } },
+    });
   });
 });
 

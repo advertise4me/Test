@@ -1,4 +1,5 @@
 import { getCampaignGoalPreset, type CampaignGoal } from "@/lib/campaignPresets";
+import { buildLocationTargeting, type LocationTargetingSelection } from "@/lib/locationTargeting";
 import type { LaunchCampaignBundleInput } from "@/mcp-server/meta-client";
 
 // Builds the exact bundle mcp-server/meta-client.ts's launchCampaignBundle
@@ -11,8 +12,10 @@ import type { LaunchCampaignBundleInput } from "@/mcp-server/meta-client";
 
 export interface CampaignLaunchPayload {
   goal: CampaignGoal;
-  city: string;
-  radiusMiles: number;
+  /** The Where step's granularity selection (new-campaign-widget spec, Phase 8) - feeds buildLocationTargeting below. */
+  location: LocationTargetingSelection;
+  /** Plain-language place name (e.g. "Miami, FL") - naming/display only, never fed into targeting. */
+  locationLabel: string;
   /** Dollars, matching CampaignWidget's own form state - converted to minor units (cents) here. */
   dailyBudget: number;
   mediaKind: "image" | "video";
@@ -46,7 +49,7 @@ export function buildLaunchBundleInput(
   business: LaunchBusinessContext,
 ): LaunchBundleBase {
   const preset = getCampaignGoalPreset(payload.goal);
-  const baseName = `${business.businessName?.trim() || "New campaign"} - ${preset.label} - ${payload.city}`;
+  const baseName = `${business.businessName?.trim() || "New campaign"} - ${preset.label} - ${payload.locationLabel}`;
   const dailyBudgetMinorUnits = Math.round(payload.dailyBudget * 100);
   const headline = payload.headline?.trim() || undefined;
 
@@ -59,16 +62,12 @@ export function buildLaunchBundleInput(
       name: `${baseName} - Ad set`,
       optimizationGoal: preset.optimizationGoal,
       billingEvent: preset.billingEvent,
-      // Known simplification: the widget only collects a city name + a
-      // radius in miles, and this app has no geocoding step to turn that
-      // into the lat/lng custom_locations Meta's radius targeting needs
-      // (same category of known gap as meta-client.ts's own "interest and
-      // behavior targeting... aren't supported yet" note). Country-level
-      // targeting is the honest default until geocoding exists - it never
-      // claims a radius restriction it doesn't actually enforce. The city/
-      // radius the user entered still drives the Review step's plain-
-      // language summary and the campaign/ad-set naming above.
-      targeting: { countries: ["US"] },
+      // Resolved via Meta's own location-search keys (new-campaign-widget
+      // spec, Phase 8 - lib/locationTargeting.ts), not a lat/lng guess -
+      // country/region/city-key targeting depending on which granularity
+      // the Where step's user picked, "open" defaulting to the business's
+      // home country.
+      targeting: buildLocationTargeting(payload.location),
       dailyBudget: dailyBudgetMinorUnits,
     },
     ad: {

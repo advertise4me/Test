@@ -470,6 +470,14 @@ export async function updateAdStatus(
 export interface SimpleTargeting {
   /** ISO 3166-1 alpha-2 country codes, e.g. ["US"]. */
   countries?: string[];
+  /** State/province-level targeting, by Meta's own geo-search region key (new-campaign-widget spec, Phase 8 - see lib/metaGeoSearch.ts). */
+  regions?: Array<{ key: string }>;
+  /** City-level targeting with a radius, by Meta's own geo-search city key - not a lat/lng pin (see customLocations below for that). */
+  cities?: Array<{
+    key: string;
+    radius: number;
+    distanceUnit?: "mile" | "kilometer";
+  }>;
   /** Radius-based locations - no name lookup needed, just coordinates. */
   customLocations?: Array<{
     latitude: number;
@@ -486,6 +494,16 @@ export interface SimpleTargeting {
 function buildTargetingSpec(targeting: SimpleTargeting): Record<string, unknown> {
   const geoLocations: Record<string, unknown> = {};
   if (targeting.countries?.length) geoLocations.countries = targeting.countries;
+  if (targeting.regions?.length) {
+    geoLocations.regions = targeting.regions.map((region) => ({ key: region.key }));
+  }
+  if (targeting.cities?.length) {
+    geoLocations.cities = targeting.cities.map((city) => ({
+      key: city.key,
+      radius: city.radius,
+      distance_unit: city.distanceUnit ?? "mile",
+    }));
+  }
   if (targeting.customLocations?.length) {
     geoLocations.custom_locations = targeting.customLocations.map((loc) => ({
       latitude: loc.latitude,

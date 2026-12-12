@@ -1,6 +1,7 @@
 import "server-only";
 import { prisma } from "@/lib/db";
 import type { BusinessProfile } from "@prisma/client";
+import type { LocationGeoSuggestion } from "@/lib/locationTargeting";
 
 // Data layer for the campaign widget's per-user BusinessProfile (see
 // prisma/schema.prisma). Kept separate from the admin assignment route and
@@ -40,6 +41,34 @@ export async function seedBusinessProfileIfMissing(
 
 export async function getBusinessProfile(userId: string): Promise<BusinessProfile | null> {
   return prisma.businessProfile.findUnique({ where: { userId } });
+}
+
+interface GeoSuggestionCacheEntry extends LocationGeoSuggestion {
+  /** The `city` value this was resolved from - re-resolve if `city` has since changed. */
+  forCity: string;
+}
+
+function isGeoSuggestionCacheEntry(value: unknown): value is GeoSuggestionCacheEntry {
+  return typeof value === "object" && value !== null && typeof (value as { forCity?: unknown }).forCity === "string";
+}
+
+/**
+ * Reads the cached Meta location-search resolution (new-campaign-widget
+ * spec, Phase 8) for a profile's current `city`, if any - null if there's
+ * no cache yet, or if `city` has changed since it was cached (the caller is
+ * then expected to re-resolve and call cacheGeoSuggestion).
+ */
+export function readCachedGeoSuggestion(profile: Pick<BusinessProfile, "city" | "geoSuggestionCache">): LocationGeoSuggestion | null {
+  const cache = profile.geoSuggestionCache;
+  if (!isGeoSuggestionCacheEntry(cache)) return null;
+  if (cache.forCity !== (profile.city ?? "")) return null;
+  return { country: cache.country, region: cache.region, city: cache.city };
+}
+
+/** Caches a freshly-resolved location suggestion against the `city` it was resolved from. */
+export async function cacheGeoSuggestion(userId: string, forCity: string, suggestion: LocationGeoSuggestion): Promise<void> {
+  const entry: GeoSuggestionCacheEntry = { forCity, ...suggestion };
+  await prisma.businessProfile.update({ where: { userId }, data: { geoSuggestionCache: entry as object } });
 }
 
 export interface BusinessProfileConfirmInput {

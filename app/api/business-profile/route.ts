@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUserId } from "@/lib/session";
 import { confirmBusinessProfile, getBusinessProfile } from "@/lib/businessProfile";
+import { getOrResolveGeoSuggestion } from "@/lib/businessGeo";
 
 // Backs the one-time /complete-profile follow-up screen (new-campaign-widget
 // spec, section 2): GET returns the seeded defaults to prefill the form,
@@ -20,6 +21,14 @@ export async function GET() {
   }
 
   const profile = await getBusinessProfile(userId);
+  // One Meta location-search lookup, cached on the profile (new-campaign-
+  // widget spec, Phase 8) - resolves BusinessProfile.city into the country/
+  // state/city geo keys the Where step's four granularity options all
+  // pre-fill from. null if there's no city yet, no Meta token configured,
+  // or the lookup fails - the widget's Where step falls back to manual
+  // entry in that case, same as it already does for every other prefill.
+  const geoSuggestion = await getOrResolveGeoSuggestion(userId, profile);
+
   return NextResponse.json({
     businessName: profile?.businessName ?? null,
     websiteUrl: profile?.websiteUrl ?? null,
@@ -31,6 +40,7 @@ export async function GET() {
     radiusMiles: profile?.radiusMiles ?? null,
     defaultDailyBudgetCents: profile?.defaultDailyBudgetCents ?? null,
     lastCampaignDefaults: profile?.lastCampaignDefaults ?? null,
+    geoSuggestion,
   });
 }
 

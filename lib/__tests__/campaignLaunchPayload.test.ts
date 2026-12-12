@@ -1,15 +1,26 @@
 import { describe, expect, it } from "vitest";
 import { buildLaunchBundleInput } from "../campaignLaunchPayload";
+import type { LocationTargetingSelection } from "../locationTargeting";
 
 // Pure data-shaping - no mocks needed. Exercises the one place that turns
 // the widget's Review-step payload into exactly what will be sent to Meta
-// (new-campaign-widget spec, Phase 6).
+// (new-campaign-widget spec, Phase 6; location targeting rebuilt in Phase 8
+// - see lib/__tests__/locationTargeting.test.ts for the four granularity
+// cases in isolation).
+
+const US = { key: "US", name: "United States" };
+const FLORIDA = { key: "3847", name: "Florida" };
+const MIAMI = { key: "2418779", name: "Miami" };
+
+function cityLocation(radiusMiles = 10): LocationTargetingSelection {
+  return { granularity: "city", country: US, region: FLORIDA, city: MIAMI, radiusMiles };
+}
 
 function baseImagePayload() {
   return {
     goal: "calls" as const,
-    city: "Miami, FL",
-    radiusMiles: 10,
+    location: cityLocation(),
+    locationLabel: "Miami, FL",
     dailyBudget: 25,
     mediaKind: "image" as const,
     mediaRef: "image_hash_abc",
@@ -72,8 +83,33 @@ describe("buildLaunchBundleInput", () => {
     expect(bundle.ad.headline).toBeUndefined();
   });
 
-  it("defaults geo targeting to country-level (US) - no geocoding step exists for city/radius yet", () => {
+  it("uses the business name's location label for naming, not the targeting keys", () => {
     const bundle = buildLaunchBundleInput(baseImagePayload(), business);
-    expect(bundle.adSet.targeting).toEqual({ countries: ["US"] });
+    expect(bundle.campaign.name).toContain("Miami, FL");
+  });
+
+  describe("location targeting (all four granularities)", () => {
+    it("targets by city key + radius for city-level granularity", () => {
+      const bundle = buildLaunchBundleInput({ ...baseImagePayload(), location: cityLocation(25) }, business);
+      expect(bundle.adSet.targeting).toEqual({ cities: [{ key: "2418779", radius: 25, distanceUnit: "mile" }] });
+    });
+
+    it("targets by region key for state-level granularity", () => {
+      const location: LocationTargetingSelection = { granularity: "state", country: US, region: FLORIDA, city: null, radiusMiles: 10 };
+      const bundle = buildLaunchBundleInput({ ...baseImagePayload(), location, locationLabel: "Florida" }, business);
+      expect(bundle.adSet.targeting).toEqual({ regions: [{ key: "3847" }] });
+    });
+
+    it("targets by country code for country-level granularity", () => {
+      const location: LocationTargetingSelection = { granularity: "country", country: US, region: null, city: null, radiusMiles: 10 };
+      const bundle = buildLaunchBundleInput({ ...baseImagePayload(), location, locationLabel: "United States" }, business);
+      expect(bundle.adSet.targeting).toEqual({ countries: ["US"] });
+    });
+
+    it("defaults open (no manual restriction) to the resolved home country", () => {
+      const location: LocationTargetingSelection = { granularity: "open", country: US, region: null, city: null, radiusMiles: 10 };
+      const bundle = buildLaunchBundleInput({ ...baseImagePayload(), location, locationLabel: "United States" }, business);
+      expect(bundle.adSet.targeting).toEqual({ countries: ["US"] });
+    });
   });
 });

@@ -14,6 +14,13 @@ import {
 } from "@/lib/campaignPresets";
 import type { CampaignFormSpec } from "@/lib/parseAssistantContent";
 import {
+  LOCATION_GRANULARITIES,
+  isLocationSelectionComplete,
+  type GeoKey,
+  type LocationGeoSuggestion,
+  type LocationGranularity,
+} from "@/lib/locationTargeting";
+import {
   classifyCreativeSpec,
   convertImageToJpeg,
   detectMediaFormat,
@@ -105,6 +112,29 @@ const GOAL_ICONS: Record<CampaignGoal, typeof Phone> = {
 const STEP_LABELS = ["Goal", "Where", "Budget", "Creative", "Review"];
 const RADIUS_CHIPS = [5, 10, 15, 25, 50];
 
+/** Plain-language place name for the chosen granularity - naming/display only (new-campaign-widget spec, Phase 8). Targeting itself comes from lib/locationTargeting.ts's buildLocationTargeting. */
+function locationPlaceName(form: Pick<CampaignFormData, "locationGranularity" | "locationCountry" | "locationRegion" | "locationCity">): string {
+  switch (form.locationGranularity) {
+    case "country":
+      return form.locationCountry?.name ?? "";
+    case "state":
+      return form.locationRegion?.name ?? "";
+    case "city":
+      return form.locationCity?.name ?? "";
+    case "open":
+      return form.locationCountry?.name ?? "";
+  }
+}
+
+/** The Review step's plain-language description of where the campaign will run. */
+function describeLocation(form: Pick<CampaignFormData, "locationGranularity" | "locationCountry" | "locationRegion" | "locationCity" | "radiusMiles">): string {
+  const place = locationPlaceName(form);
+  if (!place) return "your area";
+  if (form.locationGranularity === "city") return `${place} (within ${form.radiusMiles} miles)`;
+  if (form.locationGranularity === "open") return `all of ${place}`;
+  return place;
+}
+
 const SPEC_BADGE: Record<SpecStatus, { label: string; bg: string; text: string }> = {
   good: { label: "Good", bg: "var(--db-success-bg)", text: "var(--db-success-text)" },
   limited: { label: "Will run, with limits", bg: "var(--db-warning-bg)", text: "var(--db-warning-text)" },
@@ -120,11 +150,33 @@ interface BusinessProfileDefaults {
   radiusMiles: number | null;
   defaultDailyBudgetCents: number | null;
   lastCampaignDefaults: Record<string, unknown> | null;
+  /** One Meta location-search lookup of `city`, cached server-side (new-campaign-widget spec, Phase 8) - pre-fills all four Where-step granularities at once. */
+  geoSuggestion: LocationGeoSuggestion | null;
 }
+
+/** One /api/geo/search result - see that route and lib/metaGeoSearch.ts. */
+interface GeoSearchResult {
+  key: string;
+  name: string;
+  context: string;
+  /** Only populated for a city-type result - the same one-lookup data BusinessProfile's own geoSuggestion carries. */
+  country?: GeoKey | null;
+  region?: GeoKey | null;
+}
+
+const GRANULARITY_TO_SEARCH_TYPE: Record<Exclude<LocationGranularity, "open">, "country" | "region" | "city"> = {
+  country: "country",
+  state: "region",
+  city: "city",
+};
 
 interface CampaignFormData {
   goal: CampaignGoal | null;
-  city: string;
+  locationGranularity: LocationGranularity;
+  locationCountry: GeoKey | null;
+  locationRegion: GeoKey | null;
+  locationCity: GeoKey | null;
+  /** Only meaningful for "city" granularity - Meta's per-city radius targeting. */
   radiusMiles: number;
   dailyBudget: number;
   /** Image hash or video id, whichever the upload returned. */
@@ -161,7 +213,10 @@ export default function CampaignWidget({
   const [category, setCategory] = useState<string | null>(null);
   const [form, setForm] = useState<CampaignFormData>({
     goal: initialData?.goal ?? null,
-    city: initialData?.city ?? "",
+    locationGranularity: "city",
+    locationCountry: null,
+    locationRegion: null,
+    locationCity: null,
     radiusMiles: initialData?.radiusMiles ?? 10,
     dailyBudget: initialData?.dailyBudget ?? 20,
     mediaKind: null,
@@ -182,6 +237,14 @@ export default function CampaignWidget({
   const [launching, setLaunching] = useState<"paused" | "live" | null>(null);
   const [launchError, setLaunchError] = useState<LaunchError | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Where step (Phase 8): free-text box backing whichever granularity is
+  // selected, its live autocomplete results, and a debounce handle - see
+  // handleLocationQueryChange/searchLocations/pickLocationResult below.
+  const [locationQuery, setLocationQuery] = useState(initialData?.city ?? "");
+  const [locationResults, setLocationResults] = useState<GeoSearchResult[]>([]);
+  const [locationSearching, setLocationSearching] = useState(false);
+  const locationDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // AI-drafted budgets + copy (Phase 4). draftBudgets stays null until the
   // first /api/campaigns/draft response lands, so the Budget step shows the
@@ -242,20 +305,26 @@ export default function CampaignWidget({
         setCategory(data.category);
         const last = data.lastCampaignDefaults ?? {};
         const lastGoal = last.goal;
-        const lastCity = typeof last.city === "string" ? last.city : undefined;
-        const lastRadius = typeof last.radiusMiles === "number" ? last.radiusMiles : undefined;
         const lastDailyBudget = typeof last.dailyBudget === "number" ? last.dailyBudget : undefined;
 
         setForm((prev) => ({
           ...prev,
           goal: initialData?.goal ?? (isCampaignGoal(lastGoal) ? lastGoal : prev.goal),
-          city: initialData?.city ?? lastCity ?? data.city ?? prev.city,
-          radiusMiles: initialData?.radiusMiles ?? lastRadius ?? data.radiusMiles ?? prev.radiusMiles,
           dailyBudget:
             initialData?.dailyBudget ??
             lastDailyBudget ??
             (data.defaultDailyBudgetCents != null ? data.defaultDailyBudgetCents / 100 : prev.dailyBudget),
         }));
+
+        // The Where step's one-lookup pre-fill (new-campaign-widget spec,
+        // Phase 8) - only when initialData.city didn't already seed its own
+        // resolution above (that one wins, same priority order as every
+        // other field here).
+        if (!initialData?.city && data.geoSuggestion) {
+          const suggestion = data.geoSuggestion;
+          setForm((prev) => ({ ...prev, locationCountry: suggestion.country, locationRegion: suggestion.region, locationCity: suggestion.city }));
+          setLocationQuery(suggestion.city?.name ?? suggestion.region?.name ?? suggestion.country?.name ?? "");
+        }
       })
       .catch(() => {
         // No profile yet (e.g. a brand-new user) - the hardcoded fallbacks above stand.
@@ -266,6 +335,96 @@ export default function CampaignWidget({
     // Runs once on mount only - initialData is this widget instance's fixed seed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // initialData.city (section 1's chat handoff - e.g. "build me a campaign
+  // in Tampa") takes priority over BusinessProfile's own cached suggestion
+  // above, but it's just a free-text hint, not a resolved Meta geo key -
+  // resolve it once, the same way, so it can actually drive targeting.
+  useEffect(() => {
+    if (!initialData?.city) return;
+    let cancelled = false;
+    fetch(`/api/geo/search?type=city&q=${encodeURIComponent(initialData.city)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { results?: GeoSearchResult[] } | null) => {
+        if (cancelled || !data) return;
+        const best = data.results?.[0];
+        if (!best) return;
+        setForm((f) => ({
+          ...f,
+          locationCity: { key: best.key, name: best.name },
+          locationCountry: best.country ?? f.locationCountry,
+          locationRegion: best.region ?? f.locationRegion,
+        }));
+        setLocationQuery(best.name);
+      })
+      .catch(() => {
+        // No resolved key - the free-text hint stays in the box, but the user has to pick a match before Next enables.
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Runs once on mount only - initialData is this widget instance's fixed seed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** Shared by the Where step's autocomplete box and the pre-fill resolution above. */
+  async function searchLocations(type: "country" | "region" | "city", query: string) {
+    if (query.trim().length < 2) {
+      setLocationResults([]);
+      return;
+    }
+    setLocationSearching(true);
+    try {
+      const res = await fetch(`/api/geo/search?type=${type}&q=${encodeURIComponent(query)}`);
+      const data = res.ok ? await res.json() : null;
+      setLocationResults(Array.isArray(data?.results) ? data.results : []);
+    } catch {
+      setLocationResults([]);
+    } finally {
+      setLocationSearching(false);
+    }
+  }
+
+  /** The Where step's granularity chips - switches which field is shown/required without losing whatever's already resolved for the other granularities. */
+  function setLocationGranularity(granularity: LocationGranularity) {
+    setLocationResults([]);
+    setForm((f) => {
+      const next = { ...f, locationGranularity: granularity };
+      setLocationQuery(locationPlaceName(next));
+      return next;
+    });
+  }
+
+  /** Typing invalidates whatever was previously resolved for this granularity - only picking a suggestion below produces a real geo key. */
+  function handleLocationQueryChange(value: string) {
+    setLocationQuery(value);
+    setForm((f) => ({
+      ...f,
+      locationCountry: f.locationGranularity === "country" ? null : f.locationCountry,
+      locationRegion: f.locationGranularity === "state" ? null : f.locationRegion,
+      locationCity: f.locationGranularity === "city" ? null : f.locationCity,
+    }));
+    if (locationDebounceRef.current) clearTimeout(locationDebounceRef.current);
+    if (form.locationGranularity === "open") return;
+    const type = GRANULARITY_TO_SEARCH_TYPE[form.locationGranularity];
+    locationDebounceRef.current = setTimeout(() => void searchLocations(type, value), 300);
+  }
+
+  function pickLocationResult(result: GeoSearchResult) {
+    setLocationResults([]);
+    setLocationQuery(result.name);
+    setForm((f) => {
+      if (f.locationGranularity === "country") return { ...f, locationCountry: { key: result.key, name: result.name } };
+      if (f.locationGranularity === "state") return { ...f, locationRegion: { key: result.key, name: result.name } };
+      // City results carry their own country/region (one Meta lookup resolves all three - same idea as the automatic BusinessProfile suggestion), so picking a city keeps the other granularities consistent too.
+      return {
+        ...f,
+        locationCity: { key: result.key, name: result.name },
+        locationCountry: result.country ?? f.locationCountry,
+        locationRegion: result.region ?? f.locationRegion,
+      };
+    });
+  }
 
   // Creative spec check (new-campaign-widget spec, Phase 5): classifies the
   // file the moment it's picked, before any upload happens, so a Blocked
@@ -423,8 +582,14 @@ export default function CampaignWidget({
         body: JSON.stringify({
           launchId,
           goal: form.goal,
-          city: form.city,
-          radiusMiles: form.radiusMiles,
+          location: {
+            granularity: form.locationGranularity,
+            country: form.locationCountry,
+            region: form.locationRegion,
+            city: form.locationCity,
+            radiusMiles: form.radiusMiles,
+          },
+          locationLabel: locationPlaceName(form),
           dailyBudget: form.dailyBudget,
           mediaKind: form.mediaKind,
           mediaRef: form.mediaRef,
@@ -460,7 +625,13 @@ export default function CampaignWidget({
     step === 0
       ? form.goal !== null
       : step === 1
-        ? form.city.trim().length > 0
+        ? isLocationSelectionComplete({
+            granularity: form.locationGranularity,
+            country: form.locationCountry,
+            region: form.locationRegion,
+            city: form.locationCity,
+            radiusMiles: form.radiusMiles,
+          })
         : step === 2
           ? form.dailyBudget > 0
           : step === 3
@@ -530,39 +701,100 @@ export default function CampaignWidget({
       {step === 1 && (
         <div className="space-y-4">
           <div>
-            <label className="mb-1 block text-xs font-medium" style={{ color: "var(--db-text-secondary)" }}>
-              City
-            </label>
-            <input
-              value={form.city}
-              onChange={(e) => setForm((f) => ({ ...f, city: e.target.value }))}
-              placeholder="e.g. Miami, FL"
-              className="w-full rounded-[var(--db-radius-pill)] px-4 py-2.5 text-sm focus:outline-none"
-              style={{ background: "var(--db-bg)", border: "var(--db-border-width) solid var(--db-border)", color: "var(--db-text-primary)" }}
-            />
-          </div>
-          <div>
             <label className="mb-2 block text-xs font-medium" style={{ color: "var(--db-text-secondary)" }}>
-              Radius
+              Targeting granularity
             </label>
             <div className="flex flex-wrap gap-2">
-              {RADIUS_CHIPS.map((r) => (
+              {LOCATION_GRANULARITIES.map((g) => (
                 <button
-                  key={r}
+                  key={g.value}
                   type="button"
-                  onClick={() => setForm((f) => ({ ...f, radiusMiles: r }))}
+                  onClick={() => setLocationGranularity(g.value)}
                   className="rounded-[var(--db-radius-pill)] px-3 py-1.5 text-sm font-medium"
                   style={{
-                    background: form.radiusMiles === r ? "var(--db-accent)" : "var(--db-surface-2)",
-                    color: form.radiusMiles === r ? "#ffffff" : "var(--db-text-primary)",
+                    background: form.locationGranularity === g.value ? "var(--db-accent)" : "var(--db-surface-2)",
+                    color: form.locationGranularity === g.value ? "#ffffff" : "var(--db-text-primary)",
                     border: "var(--db-border-width) solid var(--db-border)",
                   }}
                 >
-                  {r} mi
+                  {g.label}
                 </button>
               ))}
             </div>
           </div>
+
+          {form.locationGranularity === "open" ? (
+            <p className="text-sm" style={{ color: "var(--db-text-secondary)" }}>
+              {form.locationCountry
+                ? `No manual restriction - this will target all of ${form.locationCountry.name}.`
+                : "We don't know your home country yet - pick Country, State, or City instead."}
+            </p>
+          ) : (
+            <div className="relative">
+              <label className="mb-1 block text-xs font-medium" style={{ color: "var(--db-text-secondary)" }}>
+                {form.locationGranularity === "country" ? "Country" : form.locationGranularity === "state" ? "State" : "City"}
+              </label>
+              <input
+                value={locationQuery}
+                onChange={(e) => handleLocationQueryChange(e.target.value)}
+                placeholder={
+                  form.locationGranularity === "country" ? "e.g. United States" : form.locationGranularity === "state" ? "e.g. Florida" : "e.g. Miami, FL"
+                }
+                className="w-full rounded-[var(--db-radius-pill)] px-4 py-2.5 text-sm focus:outline-none"
+                style={{ background: "var(--db-bg)", border: "var(--db-border-width) solid var(--db-border)", color: "var(--db-text-primary)" }}
+              />
+              {locationResults.length > 0 && (
+                <ul
+                  className="absolute left-0 right-0 z-10 mt-1 max-h-48 overflow-auto rounded-[var(--db-radius-card)] text-sm"
+                  style={{ background: "var(--db-surface)", border: "var(--db-border-width) solid var(--db-border)" }}
+                >
+                  {locationResults.map((result) => (
+                    <li key={result.key}>
+                      <button
+                        type="button"
+                        onClick={() => pickLocationResult(result)}
+                        className="block w-full px-3 py-2 text-left"
+                        style={{ color: "var(--db-text-primary)" }}
+                      >
+                        {result.name}
+                        {result.context && <span style={{ color: "var(--db-text-secondary)" }}> · {result.context}</span>}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {!canNext && !locationSearching && locationResults.length === 0 && locationQuery.trim().length >= 2 && (
+                <p className="mt-1 text-xs" style={{ color: "var(--db-text-secondary)" }}>
+                  Keep typing or try a different spelling - pick a match once it appears.
+                </p>
+              )}
+            </div>
+          )}
+
+          {form.locationGranularity === "city" && (
+            <div>
+              <label className="mb-2 block text-xs font-medium" style={{ color: "var(--db-text-secondary)" }}>
+                Radius
+              </label>
+              <div className="flex flex-wrap gap-2">
+                {RADIUS_CHIPS.map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setForm((f) => ({ ...f, radiusMiles: r }))}
+                    className="rounded-[var(--db-radius-pill)] px-3 py-1.5 text-sm font-medium"
+                    style={{
+                      background: form.radiusMiles === r ? "var(--db-accent)" : "var(--db-surface-2)",
+                      color: form.radiusMiles === r ? "#ffffff" : "var(--db-text-primary)",
+                      border: "var(--db-border-width) solid var(--db-border)",
+                    }}
+                  >
+                    {r} mi
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -754,7 +986,7 @@ export default function CampaignWidget({
             <div className="flex justify-between gap-3">
               <dt style={{ color: "var(--db-text-secondary)" }}>Where</dt>
               <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
-                {form.city || "—"} · {form.radiusMiles} mi
+                {describeLocation(form)}
               </dd>
             </div>
             <div className="flex justify-between gap-3">
@@ -788,8 +1020,8 @@ export default function CampaignWidget({
           )}
 
           <p className="text-sm" style={{ color: "var(--db-text-secondary)" }}>
-            This will create a {preset ? preset.label.toLowerCase() : "new"} campaign targeting{" "}
-            {form.city || "your area"} (within {form.radiusMiles} miles), spending ${form.dailyBudget}/day.
+            This will create a {preset ? preset.label.toLowerCase() : "new"} campaign targeting {describeLocation(form)}, spending $
+            {form.dailyBudget}/day.
           </p>
 
           <label className="flex items-start gap-2 text-xs" style={{ color: "var(--db-text-secondary)" }}>

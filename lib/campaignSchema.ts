@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isCampaignGoal, type CampaignGoal } from "@/lib/campaignPresets";
+import { isLocationSelectionComplete } from "@/lib/locationTargeting";
 
 // The validated shape of CampaignWidget.tsx step 5's payload to
 // POST /api/campaigns/launch (new-campaign-widget spec, Phase 6). Nothing
@@ -8,6 +9,29 @@ import { isCampaignGoal, type CampaignGoal } from "@/lib/campaignPresets";
 // logged-in session, never read from this body (see
 // app/api/campaigns/launch/route.ts).
 
+// A resolved Meta geo-search result (lib/locationTargeting.ts's GeoKey) - or
+// null, for whichever of country/region/city the chosen granularity doesn't
+// need. Nullable rather than optional so every granularity's payload shape
+// is the same four keys, just some null.
+const geoKeySchema = z.object({ key: z.string().min(1), name: z.string().min(1) }).nullable();
+
+// The Where step's granularity selection (new-campaign-widget spec, Phase
+// 8) - exactly lib/locationTargeting.ts's LocationTargetingSelection, kept
+// in lockstep by hand (same convention as buildLaunchBundleInput's own
+// types) since this is the request-validation boundary, not that module's
+// own type.
+export const locationSelectionSchema = z
+  .object({
+    granularity: z.enum(["country", "state", "city", "open"]),
+    country: geoKeySchema,
+    region: geoKeySchema,
+    city: geoKeySchema,
+    radiusMiles: z.number().positive(),
+  })
+  .refine(isLocationSelectionComplete, {
+    message: "The selected location isn't fully resolved yet - pick a match from the location search.",
+  });
+
 export const campaignLaunchRequestSchema = z
   .object({
     // Generated once by the widget on reaching the Review step and kept
@@ -15,8 +39,12 @@ export const campaignLaunchRequestSchema = z
     // this makes the endpoint idempotent.
     launchId: z.string().uuid(),
     goal: z.custom<CampaignGoal>(isCampaignGoal, { message: "A valid campaign goal is required." }),
-    city: z.string().trim().min(1, "A city is required."),
-    radiusMiles: z.number().positive(),
+    location: locationSelectionSchema,
+    // Plain-language place name for the chosen location (e.g. "Miami, FL",
+    // "Florida", "United States") - drives campaign/ad-set naming and the
+    // Review step summary only; targeting itself comes from `location`
+    // above (lib/locationTargeting.ts's buildLocationTargeting).
+    locationLabel: z.string().trim().min(1, "A location is required."),
     // Dollars, matching CampaignWidget's own form state (form.dailyBudget) -
     // converted to the ad account's minor currency unit (cents) only at the
     // point this becomes a Meta API call (lib/campaignLaunchPayload.ts).
@@ -41,3 +69,4 @@ export const campaignLaunchRequestSchema = z
   });
 
 export type CampaignLaunchRequest = z.infer<typeof campaignLaunchRequestSchema>;
+export type LocationSelectionRequest = z.infer<typeof locationSelectionSchema>;

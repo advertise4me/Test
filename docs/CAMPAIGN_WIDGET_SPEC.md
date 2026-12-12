@@ -48,7 +48,11 @@ endpoint - see Phase 6 below).
    `CAMPAIGN_GOALS` (`calls` / `leads` / `website` / `messages`), each a
    `CampaignGoalPreset` mapping to the actual Meta objective/optimization
    goal/billing event/CTA/destination type the launch endpoint will need.
-2. **Where** - city (free text) + radius (chip or custom miles).
+2. **Where** - a granularity picker (Country / State / City / Open) plus a
+   location autocomplete and, for City, the radius slider - see Phase 8
+   below. Prior to Phase 8 this step only ever collected a free-text city +
+   radius, and that text never actually reached the ad set's targeting spec
+   (see Phase 8's "what Phase 6 actually shipped" note).
 3. **Budget** - suggested daily-budget chips, see Phase 4 below.
 4. **Creative** - an image or video upload (straight to Meta via
    `app/api/media/upload/route.ts`, never stored on our own disk - the
@@ -245,3 +249,85 @@ above, which already bypasses Claude almost entirely.
   Fire-and-forget - never awaited, errors are swallowed (logged to the
   server console only) so a logging failure can't affect the response the
   user actually gets.
+
+## Phase 8 - Flexible location targeting + verifying the Phase 4 copy pre-fill
+
+**What Phase 6 actually shipped, corrected here:** `buildLaunchBundleInput`
+(`lib/campaignLaunchPayload.ts`) hardcoded `targeting: { countries: ["US"] }`
+on every single launch, regardless of what the Where step's city/radius
+fields said - there was no geocoding step, so the city/radius the user typed
+only ever drove campaign naming and the Review-step summary, never the real
+Meta targeting spec. `lib/__tests__/campaignLaunchPayload.test.ts` even had a
+test asserting this was the known behavior. This phase replaces that.
+
+**Granularity.** The Where step now picks one of four
+(`lib/locationTargeting.ts`'s `LocationGranularity`): **Country**, **State**,
+**City** (+ the existing radius slider), or **Open** (no manual restriction -
+defaults to the business's resolved home country, the broadest reasonable
+default for someone who doesn't want to think about targeting). A pure
+function, `buildLocationTargeting`, maps whichever granularity was selected
+to the exact `geo_locations` shape `mcp-server/meta-client.ts`'s
+`buildTargetingSpec` needs - `{countries}` / `{regions}` / `{cities}` (never
+`customLocations`, which stays reserved for a plain lat/lng pin, not used
+here) - unit-tested for all four cases plus the "required key missing"
+failure mode in `lib/__tests__/locationTargeting.test.ts`.
+`SimpleTargeting`/`buildTargetingSpec` gained `regions`/`cities` fields
+alongside the pre-existing `countries`/`customLocations` to carry this.
+
+**One lookup, four pre-fills.** `lib/metaGeoSearch.ts` wraps Meta's
+`GET /search?type=adgeolocation` location-search endpoint. A city-type
+result already carries its own `country_code`/`country_name` and
+`region`/`region_id` alongside the city's own `key`/`name`, so
+`resolveCityGeoSuggestion` resolves `BusinessProfile.city` into all three
+(`lib/locationTargeting.ts`'s `LocationGeoSuggestion`) from a single Graph
+API call rather than four separate guesses. `GET /api/business-profile`
+resolves this once per profile and caches it on
+`BusinessProfile.geoSuggestionCache` (`lib/businessProfile.ts`'s
+`readCachedGeoSuggestion`/`cacheGeoSuggestion`, keyed on the exact `city`
+string it was resolved from, so an edited city re-resolves instead of
+serving a stale cache) - never re-fetched on every widget open. A missing
+Meta token, an unresolvable city, or a Graph API error all just mean no
+suggestion (`lib/businessGeo.ts`'s `getOrResolveGeoSuggestion`), never a
+failed profile load - the Where step falls back to manual entry the same way
+every other prefill in this widget already does.
+
+**Manual override.** `GET /api/geo/search?type=country|region|city&q=...`
+reuses the same Meta endpoint for an autocomplete dropdown on the Where
+step's text box (debounced client-side, 300ms) - chose this over a plain
+"we'll match this" text field since the targeting payload needs a real
+resolved Meta key, not a free string, and the autocomplete turned out to be
+reasonably simple given `lib/metaGeoSearch.ts` already existed for the
+automatic pre-fill. Typing invalidates whichever key was previously resolved
+for that granularity; only picking a suggestion from the dropdown produces a
+new one, and a city pick also refreshes the country/region fields from that
+same result (same one-lookup idea as the automatic suggestion). The Next
+button is disabled until the current granularity has a real resolved key
+(`lib/locationTargeting.ts`'s `isLocationSelectionComplete`, also reused
+server-side as the launch request schema's refinement).
+
+**Wire shape.** `CampaignLaunchPayload`/`campaignLaunchRequestSchema` traded
+the old flat `city`/`radiusMiles` fields for `location` (the full
+`LocationTargetingSelection` - granularity + resolved country/region/city
+keys + radius) and `locationLabel` (a plain display string, naming/Review-
+summary only, never fed into targeting). `BusinessProfile.lastCampaignDefaults`
+now stores `location`/`locationLabel` instead of `city`/`radiusMiles` too;
+the widget's own BusinessProfile-prefill no longer reads a last-campaign
+location back out of it (the per-open `geoSuggestionCache` lookup is a
+better source of truth than a stale last-campaign snapshot), only `goal`/
+`dailyBudget` still round-trip through it as before.
+
+**Ad-copy pre-fill (investigated, not a bug).** The task behind this phase
+asked to verify `POST /api/campaigns/draft` actually fires eagerly with just
+profile+goal once the Creative step is reached, rather than waiting on an
+image upload. Tracing `CampaignWidget.tsx`: `requestDraft(goal)` already
+fires from a `useEffect` keyed on reaching the **Budget** step (step index
+2, one full step before Creative), goal-only, no image - exactly the
+"eager, profile+goal only" call the task described wanting. A second call
+re-fires with the chosen image once one's picked on the Creative step, to
+refine the copy - that part was already correctly additive, not a
+replacement for the eager call. Confirmed live (dev server + a scripted
+click-through): `/api/campaigns/draft` fires exactly once on reaching the
+Budget step, and `headline`/`primaryText` are already non-empty by the time
+the Creative step renders, before any file is chosen. No code change was
+needed for this part - Phase 4's eager-draft design already works as
+intended.

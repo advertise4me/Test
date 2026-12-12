@@ -158,6 +158,14 @@ model BusinessProfile {
   // lib/businessProfile.ts's saveLastCampaignDefaults. Shape is defined by
   // the launch endpoint (Phase 6), not here.
   lastCampaignDefaults    Json?
+  // Cached Meta location-search resolution of `city` above (new-campaign-
+  // widget spec, Phase 8) - { forCity, country: {key,name}, region, city }
+  // (lib/locationTargeting.ts's LocationGeoSuggestion, plus the `city`
+  // string it was resolved from). Lets the Where step's four granularity
+  // options all pre-fill from one Meta API call instead of re-fetching it
+  // on every widget open; re-resolved only when `city` no longer matches
+  // `forCity`. Shape owned by lib/businessProfile.ts, not here.
+  geoSuggestionCache      Json?
   profileConfirmedAt      DateTime?
   createdAt               DateTime  @default(now())
   updatedAt               DateTime  @updatedAt
