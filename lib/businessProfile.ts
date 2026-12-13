@@ -39,6 +39,37 @@ export async function seedBusinessProfileIfMissing(
   });
 }
 
+/**
+ * Real production bug (Dec 2026): a Page is often assigned/discovered
+ * *after* the BusinessProfile row already exists - the admin assigns the ad
+ * account first and attaches a Page later (self-service picker, or a
+ * one-off backfill like scripts/backfillPageAndInstagram.ts) - and
+ * seedBusinessProfileIfMissing above is a deliberate no-op once the row
+ * exists, so that later Page name never reaches BusinessProfile.businessName.
+ * The widget's draft-copy prompt (lib/draftCopy.ts) then has nothing
+ * specific to write from forever, even once a good name (e.g. the client's
+ * actual Page name) is known - and the user never sees /complete-profile
+ * again to fix it by hand once profileConfirmedAt is set. This backfills
+ * businessName from a newly-known Page name whenever there's nothing better
+ * there yet - creates the row if it's missing entirely (same as
+ * seedBusinessProfileIfMissing), or fills in businessName only if it's
+ * still empty. Never overwrites a name the user has actually set or
+ * confirmed.
+ */
+export async function backfillBusinessNameFromPage(userId: string, pageName: string | null): Promise<void> {
+  const name = pageName?.trim();
+  if (!name) return;
+
+  const existing = await prisma.businessProfile.findUnique({ where: { userId } });
+  if (!existing) {
+    await prisma.businessProfile.create({ data: { userId, businessName: name } });
+    return;
+  }
+  if (existing.businessName && existing.businessName.trim().length > 0) return;
+
+  await prisma.businessProfile.update({ where: { userId }, data: { businessName: name } });
+}
+
 export async function getBusinessProfile(userId: string): Promise<BusinessProfile | null> {
   return prisma.businessProfile.findUnique({ where: { userId } });
 }

@@ -24,6 +24,19 @@ export interface CampaignLaunchPayload {
   /** The image hash or video id the media upload step already returned. */
   mediaRef: string;
   videoThumbnailHash?: string | null;
+  /**
+   * Up to two extra image uploads for Meta's other basic placement shapes
+   * (4:5 and 9:16) alongside the required 1:1 `mediaRef` - already uploaded
+   * to Meta, so just hashes by the time they reach here. Accepted for
+   * completeness and future use (e.g. real per-placement asset_feed_spec
+   * wiring), but buildLaunchBundleInput below deliberately does NOT fold
+   * them into the returned bundle - only mediaRef (the 1:1 image) is ever
+   * used as the ad creative's imageHash, same as before this field existed.
+   * app/api/campaigns/launch/route.ts reads this directly (not through the
+   * built bundle) to tell the user only the primary image is live for now,
+   * so it's never silently dropped.
+   */
+  additionalImageHashes?: { fourFive?: string; nineSixteen?: string };
   headline?: string;
   primaryText: string;
 }

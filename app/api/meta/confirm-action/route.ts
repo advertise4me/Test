@@ -51,7 +51,9 @@ function buildSuccessDetail(tool: string, input: Record<string, unknown>, result
     case "create_ad_set":
       return `Created ad set "${String(input.name)}"${idSuffix}, status: PAUSED.`;
     case "create_ad_creative":
-      return `Created ad creative${idSuffix}.`;
+      return resultText.includes('"instagramActorIdRejected":true')
+        ? `Created ad creative${idSuffix}.${INSTAGRAM_DROPPED_NOTE}`
+        : `Created ad creative${idSuffix}.`;
     case "create_ad":
       return `Created ad "${String(input.name)}"${idSuffix}, status: PAUSED.`;
     case "update_campaign":
@@ -74,6 +76,13 @@ function buildSuccessDetail(tool: string, input: Record<string, unknown>, result
 const LAUNCH_SUCCESS_DETAIL =
   "Your campaign, ad set, and ad are all created and ready. Everything is paused for now, so nothing is " +
   "spending yet - let me know in the chat when you'd like it to go live.";
+
+// Appended only when a stored Instagram actor id turned out to be unusable
+// for ads and got dropped (see mcp-server/meta-client.ts's createAdCreative)
+// - the launch still fully succeeded, just Facebook-only.
+const INSTAGRAM_DROPPED_NOTE =
+  " One thing to flag: this ad will only run on Facebook - the linked Instagram account couldn't be used for " +
+  "ads. Reconnect it from Settings > Connected accounts to also run on Instagram.";
 
 export async function POST(req: NextRequest) {
   const userId = await getCurrentUserId();
@@ -255,7 +264,8 @@ async function handleLaunchCampaignResult(
       // audit row's objectId is the real campaign, not undefined.
       await logSpendApproval(userId, action.tool, enforcedInput, JSON.stringify({ id: result.campaignId }), action.spendDetails);
     }
-    return NextResponse.json({ status: "confirmed", detail: LAUNCH_SUCCESS_DETAIL });
+    const detail = result.instagramActorIdRejected ? LAUNCH_SUCCESS_DETAIL + INSTAGRAM_DROPPED_NOTE : LAUNCH_SUCCESS_DETAIL;
+    return NextResponse.json({ status: "confirmed", detail });
   }
 
   console.error("confirm-action: launch_campaign failed", { userId, failedStep: result.failedStep, error: result.error });

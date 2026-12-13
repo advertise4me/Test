@@ -59,6 +59,40 @@ describe("buildLaunchBundleInput", () => {
     expect(bundle.ad.videoThumbnailImageHash).toBeUndefined();
   });
 
+  // Multi-format creative upload (new-campaign-widget spec, Creative step):
+  // up to two extra image uploads (4:5, 9:16) alongside the required 1:1
+  // mediaRef. At this pass, only mediaRef ever becomes the creative's
+  // imageHash - additionalImageHashes is accepted/passed through (already
+  // uploaded to Meta - see app/api/media/upload/route.ts) but deliberately
+  // not folded into the Meta-bound bundle (app/api/campaigns/launch/
+  // route.ts reads it directly to tell the user only the primary image is
+  // live for now, rather than silently dropping it).
+  describe("additionalImageHashes (multi-format creative upload)", () => {
+    it("still uses only the 1:1 mediaRef as imageHash with no additional formats uploaded (1 image)", () => {
+      const bundle = buildLaunchBundleInput(baseImagePayload(), business);
+      expect(bundle.ad.imageHash).toBe("image_hash_abc");
+    });
+
+    it("doesn't fold a single additional format (2 images total) into the Meta-bound bundle", () => {
+      const bundle = buildLaunchBundleInput(
+        { ...baseImagePayload(), additionalImageHashes: { fourFive: "hash_4x5" } },
+        business,
+      );
+      expect(bundle.ad.imageHash).toBe("image_hash_abc");
+      expect(bundle.ad).not.toHaveProperty("additionalImageHashes");
+    });
+
+    it("doesn't fold both additional formats (3 images total) into the Meta-bound bundle either", () => {
+      const bundle = buildLaunchBundleInput(
+        { ...baseImagePayload(), additionalImageHashes: { fourFive: "hash_4x5", nineSixteen: "hash_9x16" } },
+        business,
+      );
+      expect(bundle.ad.imageHash).toBe("image_hash_abc");
+      expect(bundle.ad).not.toHaveProperty("additionalImageHashes");
+      expect(bundle).not.toHaveProperty("additionalImageHashes");
+    });
+  });
+
   it("uses a video id + thumbnail hash for a video creative and no imageHash", () => {
     const bundle = buildLaunchBundleInput(
       { ...baseImagePayload(), mediaKind: "video", mediaRef: "video_123", videoThumbnailHash: "thumb_hash_1" },

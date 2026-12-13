@@ -36,6 +36,8 @@ export interface LaunchCreatedIds {
   creativeId?: string;
   adId?: string;
   activated?: LaunchActivationState;
+  /** True when a stored Instagram actor id was dropped because Meta rejected it as unusable for ads (see mcp-server/meta-client.ts's createAdCreative) - the ad still posted, Facebook-only. */
+  instagramActorIdRejected?: boolean;
 }
 
 export type LaunchOrchestrationStep = LaunchStep | ActivationStep;
@@ -173,6 +175,7 @@ async function runCreationAndActivation(
       adSetId: result.adSetId,
       creativeId: result.creativeId,
       adId: result.adId,
+      instagramActorIdRejected: result.instagramActorIdRejected,
     };
     if (result.failedStep) {
       return {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { AlertTriangle, CheckCircle2, ChevronLeft, FileText, Globe, ImageUp, MessageCircle, Phone, X } from "lucide-react";
 import { dashboardIconStrokeWidth } from "@/lib/theme/dashboard";
 import ChoosePageModal from "@/components/dashboard/ChoosePageModal";
@@ -81,12 +81,33 @@ function clearStoredLaunchId(): void {
   }
 }
 
+// Meta's other two basic placement shapes (new-campaign-widget spec,
+// Creative step) - 1:1 (square, Feed) stays the single required upload
+// (form.mediaRef/mediaKind/mediaPreviewUrl above); these two are optional
+// add-ons, image-only (no extra formats for a video creative), each
+// independently removable. See handleAdditionalImageFile/clearAdditionalImage below.
+type AdditionalFormatKey = "fourFive" | "nineSixteen";
+
+interface AdditionalImageSlot {
+  ref: string;
+  previewUrl: string;
+  specStatus: SpecStatus;
+  specWarnings: string[];
+}
+
+const ADDITIONAL_FORMATS: { key: AdditionalFormatKey; label: string }[] = [
+  { key: "fourFive", label: "4:5 Portrait" },
+  { key: "nineSixteen", label: "9:16 Vertical" },
+];
+
 interface LaunchSuccess {
   campaignId?: string;
   adSetId?: string;
   adId?: string;
   live?: boolean;
   adsManagerUrl?: string;
+  /** Set only when the launch succeeded but with a caveat worth flagging - e.g. a linked Instagram account turned out to be unusable for ads, so the ad is Facebook-only (see app/api/campaigns/launch/route.ts). Never set on an actual failure. */
+  note?: string;
 }
 
 /** The one short assistant-style chat message a successful launch appends - see onLaunched below. */
@@ -94,7 +115,8 @@ function buildLaunchMessage(result: LaunchSuccess): string {
   const statusLabel = result.live ? "Live - spending now" : "Paused - not spending yet";
   const idsLine = `Campaign id: ${result.campaignId ?? "—"} · Ad set id: ${result.adSetId ?? "—"} · Ad id: ${result.adId ?? "—"}`;
   const link = result.adsManagerUrl ? `\n\n[View in Ads Manager](${result.adsManagerUrl})` : "";
-  return `Your campaign is ready. Status: **${statusLabel}**.\n\n${idsLine}${link}`;
+  const note = result.note ? `\n\n${result.note}` : "";
+  return `Your campaign is ready. Status: **${statusLabel}**.\n\n${idsLine}${link}${note}`;
 }
 
 interface LaunchError {
@@ -243,6 +265,22 @@ export default function CampaignWidget({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [specStatus, setSpecStatus] = useState<SpecStatus | null>(null);
   const [specWarnings, setSpecWarnings] = useState<string[]>([]);
+  // The optional 4:5/9:16 extra image uploads - see ADDITIONAL_FORMATS above.
+  const [additionalImages, setAdditionalImages] = useState<Record<AdditionalFormatKey, AdditionalImageSlot | null>>({
+    fourFive: null,
+    nineSixteen: null,
+  });
+  const [additionalUploading, setAdditionalUploading] = useState<AdditionalFormatKey | null>(null);
+  const [additionalUploadError, setAdditionalUploadError] = useState<Record<AdditionalFormatKey, string | null>>({
+    fourFive: null,
+    nineSixteen: null,
+  });
+  const fourFiveFileInputRef = useRef<HTMLInputElement>(null);
+  const nineSixteenFileInputRef = useRef<HTMLInputElement>(null);
+  const additionalFileInputRefs: Record<AdditionalFormatKey, RefObject<HTMLInputElement | null>> = {
+    fourFive: fourFiveFileInputRef,
+    nineSixteen: nineSixteenFileInputRef,
+  };
   const [goLiveChecked, setGoLiveChecked] = useState(false);
   const [launchId] = useState(readOrCreateLaunchId);
   // Which button's request is in flight, if any - also doubles as the retry
@@ -597,6 +635,92 @@ export default function CampaignWidget({
     setSpecWarnings([]);
   }
 
+  /**
+   * One of the two optional 4:5/9:16 extra formats (new-campaign-widget
+   * spec, Creative step - real user feedback: "It recommends to add another
+   * format, but doesn't have the option to add it"). Image-only - unlike
+   * the primary upload above, there's no video_data equivalent here. Each
+   * slot gets its own spec-check badge from the same classifyCreativeSpec
+   * used for the primary image, and is independently removable
+   * (clearAdditionalImage below) without touching the primary or the other
+   * slot.
+   */
+  async function handleAdditionalImageFile(key: AdditionalFormatKey, file: File) {
+    setAdditionalUploadError((prev) => ({ ...prev, [key]: null }));
+
+    const kind = detectMediaKind(file);
+    if (kind !== "image") {
+      setAdditionalUploadError((prev) => ({ ...prev, [key]: "Please choose an image file (JPG, PNG)." }));
+      return;
+    }
+
+    let workingFile = file;
+    let format = detectMediaFormat(file, "image");
+    if (isConvertibleFormat(format)) {
+      setAdditionalUploading(key);
+      try {
+        workingFile = await convertImageToJpeg(file);
+        format = "jpeg";
+      } catch {
+        setAdditionalUploading(null);
+        setAdditionalUploadError((prev) => ({
+          ...prev,
+          [key]: `${format.toUpperCase()} files can't be converted automatically in this browser - export this image as a JPG and upload that instead.`,
+        }));
+        return;
+      }
+    }
+
+    let width: number;
+    let height: number;
+    try {
+      const dims = await readImageDimensions(workingFile);
+      width = dims.width;
+      height = dims.height;
+    } catch (err) {
+      setAdditionalUploading(null);
+      setAdditionalUploadError((prev) => ({ ...prev, [key]: (err as Error).message }));
+      return;
+    }
+
+    const spec = classifyCreativeSpec({ kind: "image", format, width, height, fileSizeBytes: workingFile.size });
+    if (spec.status === "blocked") {
+      setAdditionalUploading(null);
+      setAdditionalUploadError((prev) => ({ ...prev, [key]: spec.warnings[0] }));
+      return;
+    }
+
+    setAdditionalUploading(key);
+    try {
+      const formData = new FormData();
+      formData.append("file", workingFile);
+      const res = await fetch("/api/media/upload", { method: "POST", body: formData });
+      const data = await res.json();
+      if (!res.ok || data.kind !== "image") {
+        setAdditionalUploadError((prev) => ({ ...prev, [key]: data.error || "Could not upload this file." }));
+        return;
+      }
+
+      const previewUrl = URL.createObjectURL(workingFile);
+      setAdditionalImages((prev) => {
+        if (prev[key]) URL.revokeObjectURL(prev[key]!.previewUrl);
+        return { ...prev, [key]: { ref: data.ref as string, previewUrl, specStatus: spec.status, specWarnings: spec.warnings } };
+      });
+    } catch {
+      setAdditionalUploadError((prev) => ({ ...prev, [key]: "Network error - please try again." }));
+    } finally {
+      setAdditionalUploading(null);
+    }
+  }
+
+  function clearAdditionalImage(key: AdditionalFormatKey) {
+    setAdditionalImages((prev) => {
+      if (prev[key]) URL.revokeObjectURL(prev[key]!.previewUrl);
+      return { ...prev, [key]: null };
+    });
+    setAdditionalUploadError((prev) => ({ ...prev, [key]: null }));
+  }
+
   async function handleCreate(goLive: boolean) {
     if (launching) return;
     setLaunching(goLive ? "live" : "paused");
@@ -621,6 +745,18 @@ export default function CampaignWidget({
           mediaKind: form.mediaKind,
           mediaRef: form.mediaRef,
           videoThumbnailHash: form.videoThumbnailHash,
+          // Optional 4:5/9:16 extras (image creatives only) - see
+          // ADDITIONAL_FORMATS above. JSON.stringify drops an undefined
+          // value, so an unset slot is simply absent from the request body,
+          // matching lib/campaignSchema.ts's optional fields.
+          ...(form.mediaKind === "image"
+            ? {
+                additionalImageHashes: {
+                  fourFive: additionalImages.fourFive?.ref,
+                  nineSixteen: additionalImages.nineSixteen?.ref,
+                },
+              }
+            : {}),
           headline: form.headline,
           primaryText: form.primaryText,
           goLive,
@@ -935,6 +1071,75 @@ export default function CampaignWidget({
                   ))}
                 </ul>
               )}
+
+              {form.mediaKind === "image" && (
+                <div className="space-y-2">
+                  <p className="text-xs font-medium" style={{ color: "var(--db-text-secondary)" }}>
+                    Add more formats (optional) - Meta can show a different image per placement.
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {ADDITIONAL_FORMATS.map(({ key, label }) => {
+                      const slot = additionalImages[key];
+                      return (
+                        <div key={key} className="rounded-[var(--db-radius-card)] p-2" style={{ background: "var(--db-surface-2)" }}>
+                          {slot ? (
+                            <div className="flex items-center gap-2">
+                              {/* eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset */}
+                              <img src={slot.previewUrl} alt="" className="h-10 w-10 shrink-0 rounded-lg object-cover" />
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate text-xs font-medium" style={{ color: "var(--db-text-primary)" }}>
+                                  {label}
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => clearAdditionalImage(key)}
+                                  className="text-xs underline"
+                                  style={{ color: "var(--db-text-secondary)" }}
+                                >
+                                  Remove
+                                </button>
+                              </div>
+                              <span
+                                className="shrink-0 rounded-[var(--db-radius-pill)] px-2 py-0.5 text-[10px] font-semibold"
+                                style={{ background: SPEC_BADGE[slot.specStatus].bg, color: SPEC_BADGE[slot.specStatus].text }}
+                              >
+                                {SPEC_BADGE[slot.specStatus].label}
+                              </span>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => additionalFileInputRefs[key].current?.click()}
+                              disabled={additionalUploading === key}
+                              className="flex w-full flex-col items-center gap-1 py-2 text-xs disabled:opacity-50"
+                              style={{ color: "var(--db-text-secondary)" }}
+                            >
+                              <ImageUp size={16} strokeWidth={dashboardIconStrokeWidth} />
+                              {additionalUploading === key ? "Uploading…" : `+ Add ${label}`}
+                            </button>
+                          )}
+                          {additionalUploadError[key] && (
+                            <p className="mt-1 text-xs" style={{ color: "var(--db-danger-text)" }}>
+                              {additionalUploadError[key]}
+                            </p>
+                          )}
+                          <input
+                            ref={additionalFileInputRefs[key]}
+                            type="file"
+                            accept="image/*"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = "";
+                              if (file) void handleAdditionalImageFile(key, file);
+                            }}
+                            className="hidden"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <div
@@ -1082,6 +1287,32 @@ export default function CampaignWidget({
                   {SPEC_BADGE[specStatus].label}
                 </span>
               )}
+            </div>
+          )}
+
+          {(additionalImages.fourFive || additionalImages.nineSixteen) && (
+            <div className="space-y-1.5">
+              <div className="flex gap-2">
+                {ADDITIONAL_FORMATS.map(({ key, label }) => {
+                  const slot = additionalImages[key];
+                  if (!slot) return null;
+                  return (
+                    <div key={key} className="relative flex-1">
+                      {/* eslint-disable-next-line @next/next/no-img-element -- a transient blob: preview, not an optimizable remote asset */}
+                      <img src={slot.previewUrl} alt="" className="h-16 w-full rounded-[var(--db-radius-card)] object-cover" />
+                      <span
+                        className="absolute right-1 top-1 rounded-[var(--db-radius-pill)] px-1.5 py-0.5 text-[10px] font-semibold"
+                        style={{ background: SPEC_BADGE[slot.specStatus].bg, color: SPEC_BADGE[slot.specStatus].text }}
+                      >
+                        {label}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="text-xs" style={{ color: "var(--db-text-secondary)" }}>
+                Saved for later - only the square (1:1) image above is used for this ad right now.
+              </p>
             </div>
           )}
 

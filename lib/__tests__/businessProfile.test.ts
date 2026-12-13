@@ -14,6 +14,7 @@ vi.mock("@/lib/db", () => ({
 }));
 
 import {
+  backfillBusinessNameFromPage,
   cacheGeoSuggestion,
   confirmBusinessProfile,
   defaultBusinessName,
@@ -64,6 +65,60 @@ describe("seedBusinessProfileIfMissing", () => {
     await seedBusinessProfileIfMissing("user_1", { businessName: "Some other name" });
 
     expect(create).not.toHaveBeenCalled();
+  });
+});
+
+// Real production bug (Dec 2026): the Page (and a real business name) is
+// often discovered *after* the BusinessProfile row already exists -
+// seedBusinessProfileIfMissing above is a deliberate no-op once the row
+// exists, so that later Page name never reaches businessName, and the
+// draft-copy prompt (lib/draftCopy.ts) has nothing specific to write from
+// forever. backfillBusinessNameFromPage closes that gap.
+describe("backfillBusinessNameFromPage", () => {
+  beforeEach(() => {
+    findUnique.mockReset();
+    create.mockReset();
+    update.mockReset();
+  });
+
+  it("creates a profile with the Page name when the user has no profile at all yet", async () => {
+    findUnique.mockResolvedValue(null);
+    await backfillBusinessNameFromPage("user_1", "God and the executive");
+
+    expect(create).toHaveBeenCalledWith({ data: { userId: "user_1", businessName: "God and the executive" } });
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("fills in businessName when the existing profile has none yet", async () => {
+    findUnique.mockResolvedValue({ id: "bp_1", userId: "user_1", businessName: null });
+    await backfillBusinessNameFromPage("user_1", "God and the executive");
+
+    expect(update).toHaveBeenCalledWith({ where: { userId: "user_1" }, data: { businessName: "God and the executive" } });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("fills in businessName when the existing profile's name is blank/whitespace", async () => {
+    findUnique.mockResolvedValue({ id: "bp_1", userId: "user_1", businessName: "   " });
+    await backfillBusinessNameFromPage("user_1", "God and the executive");
+
+    expect(update).toHaveBeenCalledWith({ where: { userId: "user_1" }, data: { businessName: "God and the executive" } });
+  });
+
+  it("never overwrites a name the user already has", async () => {
+    findUnique.mockResolvedValue({ id: "bp_1", userId: "user_1", businessName: "God and the Executive LLC" });
+    await backfillBusinessNameFromPage("user_1", "A completely different Page name");
+
+    expect(update).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("is a no-op when there's no Page name to backfill from", async () => {
+    await backfillBusinessNameFromPage("user_1", null);
+    await backfillBusinessNameFromPage("user_1", "   ");
+
+    expect(findUnique).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
   });
 });
 

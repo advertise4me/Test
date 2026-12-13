@@ -2,6 +2,10 @@
 // One-off backfill for a single real AdAccountAssignment row that predates
 // both the self-service Page picker and the Instagram identity lookup (Dec
 // 2026 fix - see lib/adAccountAccess.ts, app/api/meta/pages/assign/route.ts).
+// Also backfills this account's BusinessProfile.businessName from the Page
+// name if it's still empty (same bug fix - see lib/businessProfile.ts's
+// backfillBusinessNameFromPage), since this row's age means the account was
+// assigned before any Page/business-name info existed for it.
 // Standalone, not app logic: run by hand, once, against the specific
 // account named below.
 //
@@ -107,6 +111,31 @@ async function main() {
       instagramUserId: updated.instagramUserId,
       instagramUsername: updated.instagramUsername,
     });
+
+    // Dec 2026 bug fix: this account's AdAccountAssignment predates the Page
+    // feature, so its BusinessProfile (if any) was seeded with no useful
+    // business name - and the widget's draft-copy prompt
+    // (lib/draftCopy.ts) has had nothing specific to write from ever since,
+    // producing generic fallback-shaped ad copy. Same inline logic as
+    // lib/businessProfile.ts's backfillBusinessNameFromPage (not imported -
+    // that module is marked "server-only" and throws outside a Next.js/
+    // webpack server context, which this standalone script isn't): fill in
+    // businessName from the Page name just confirmed above, but only if
+    // there's nothing better there already.
+    if (updated.userId) {
+      const profile = await prisma.businessProfile.findUnique({ where: { userId: updated.userId } });
+      if (!profile) {
+        await prisma.businessProfile.create({ data: { userId: updated.userId, businessName: TARGET_PAGE_NAME } });
+        console.log(`\nAlso created a BusinessProfile for this account's user with businessName "${TARGET_PAGE_NAME}".`);
+      } else if (!profile.businessName || profile.businessName.trim().length === 0) {
+        await prisma.businessProfile.update({ where: { userId: updated.userId }, data: { businessName: TARGET_PAGE_NAME } });
+        console.log(`\nAlso backfilled this account's BusinessProfile.businessName to "${TARGET_PAGE_NAME}" (was empty).`);
+      } else {
+        console.log(`\nBusinessProfile.businessName is already set ("${profile.businessName}") - left as is.`);
+      }
+    } else {
+      console.log("\nThis AdAccountAssignment has no userId (unassigned) - nothing to backfill on a BusinessProfile.");
+    }
   } finally {
     await prisma.$disconnect();
   }

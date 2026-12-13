@@ -648,7 +648,12 @@ export interface CreateAdCreativeInput {
   videoThumbnailImageHash?: string;
 }
 
-export async function createAdCreative(config: MetaClientConfig, input: CreateAdCreativeInput) {
+/** True for the exact Meta rejection this stored id is unusable for ads with ("(#100) Param instagram_actor_id must be a valid Instagram account id") - e.g. the Page's organic-only linked IG account was never shared as an advertising asset with the Business Manager. Narrow on purpose: any other Meta error (bad link, bad image hash, etc.) must still surface as-is, never get silently retried away. */
+function isInstagramActorIdRejection(error: unknown): boolean {
+  return error instanceof MetaApiError && /instagram_actor_id/i.test(error.message);
+}
+
+function buildObjectStorySpec(input: CreateAdCreativeInput, instagramActorId: string | undefined): Record<string, unknown> {
   const callToAction = input.callToAction
     ? { type: input.callToAction, value: { link: input.link } }
     : undefined;
@@ -659,8 +664,8 @@ export async function createAdCreative(config: MetaClientConfig, input: CreateAd
   // https://developers.facebook.com/docs/marketing-api/reference/ad-creative-object-story-spec.
   // Omitted entirely (not sent as null) when the Page has no linked IG
   // account, so Meta falls back to posting as the Page alone.
-  if (input.instagramActorId) {
-    objectStorySpec.instagram_actor_id = input.instagramActorId;
+  if (instagramActorId) {
+    objectStorySpec.instagram_actor_id = instagramActorId;
   }
 
   if (input.videoId) {
@@ -680,10 +685,49 @@ export async function createAdCreative(config: MetaClientConfig, input: CreateAd
       image_hash: input.imageHash,
     };
   }
+  return objectStorySpec;
+}
 
-  return graphPost<{ id: string }>(`/${config.adAccountId}/adcreatives`, config.accessToken, {
-    object_story_spec: JSON.stringify(objectStorySpec),
-  });
+/**
+ * Creates the ad creative. When a stored instagramActorId exists but Meta
+ * itself rejects it as unusable for ads (a known gap between a Page's
+ * organic "linked Instagram account" and an Instagram account actually
+ * shared as an advertising asset - see isInstagramActorIdRejection above),
+ * automatically retries once with instagram_actor_id omitted rather than
+ * failing the whole launch over a placement the stored id can't deliver
+ * anyway: returns with instagramActorIdRejected: true so the caller can
+ * tell the user Facebook-only delivery happened instead of Facebook +
+ * Instagram. Any other failure (bad link, bad image hash, etc.) still
+ * throws as-is - never silently swallowed.
+ */
+export interface CreateAdCreativeResult {
+  id: string;
+  /** Only ever present (and true) when the retry above happened - omitted entirely on the ordinary path, same "set only when it matters" convention as LaunchCampaignBundleResult.failedStep. */
+  instagramActorIdRejected?: boolean;
+}
+
+export async function createAdCreative(
+  config: MetaClientConfig,
+  input: CreateAdCreativeInput,
+): Promise<CreateAdCreativeResult> {
+  const post = (instagramActorId: string | undefined) =>
+    graphPost<{ id: string }>(`/${config.adAccountId}/adcreatives`, config.accessToken, {
+      object_story_spec: JSON.stringify(buildObjectStorySpec(input, instagramActorId)),
+    });
+
+  if (!input.instagramActorId) {
+    const result = await post(undefined);
+    return { id: result.id };
+  }
+
+  try {
+    const result = await post(input.instagramActorId);
+    return { id: result.id };
+  } catch (error) {
+    if (!isInstagramActorIdRejection(error)) throw error;
+    const result = await post(undefined);
+    return { id: result.id, instagramActorIdRejected: true };
+  }
 }
 
 export interface CreateAdInput {
@@ -846,6 +890,8 @@ export interface LaunchCampaignBundleResult {
   failedStep?: LaunchStep;
   /** Plain-enough message (Meta's own Graph API error text) - the caller is responsible for user-facing phrasing. */
   error?: string;
+  /** True when a stored Instagram actor id was dropped because Meta rejected it as unusable for ads - see createAdCreative above. The ad still posted, Facebook-only. */
+  instagramActorIdRejected?: boolean;
 }
 
 /**
@@ -900,6 +946,7 @@ export async function launchCampaignBundle(
   }
 
   let creativeId = input.existingCreativeId;
+  let instagramActorIdRejected: boolean | undefined;
   if (!creativeId) {
     if (!input.pageId) {
       return {
@@ -922,6 +969,7 @@ export async function launchCampaignBundle(
         videoThumbnailImageHash: input.ad.videoThumbnailImageHash,
       });
       creativeId = result.id;
+      instagramActorIdRejected = result.instagramActorIdRejected;
     } catch (error) {
       return { campaignId, adSetId, failedStep: "creative", error: errorMessage(error) };
     }
@@ -934,8 +982,8 @@ export async function launchCampaignBundle(
       creativeId,
       status: "PAUSED",
     });
-    return { campaignId, adSetId, creativeId, adId: result.id };
+    return { campaignId, adSetId, creativeId, adId: result.id, instagramActorIdRejected };
   } catch (error) {
-    return { campaignId, adSetId, creativeId, failedStep: "ad", error: errorMessage(error) };
+    return { campaignId, adSetId, creativeId, failedStep: "ad", error: errorMessage(error), instagramActorIdRejected };
   }
 }

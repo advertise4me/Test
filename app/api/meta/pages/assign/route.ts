@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { getCurrentUserId } from "@/lib/session";
 import { getMetaSystemUserToken, resolvePageInstagramIdentity } from "@/lib/adAccountAccess";
+import { backfillBusinessNameFromPage } from "@/lib/businessProfile";
 import { MetaApiError, listPages } from "@/mcp-server/meta-client";
 
 // Lets the logged-in user claim one of the Pages the shared System User
@@ -81,6 +82,13 @@ export async function POST(req: NextRequest) {
       instagramUsername: instagram.instagramUsername,
     },
   });
+
+  // Dec 2026 bug fix: this is the self-service connect flow, so the
+  // AdAccountAssignment row (and often its BusinessProfile) already existed
+  // with no useful business name on it - backfill one now from the Page the
+  // user just claimed, same convention as the admin assignment route. Never
+  // overwrites a name the user has actually set or confirmed.
+  await backfillBusinessNameFromPage(userId, matchedPage.name);
 
   return NextResponse.json({
     ok: true,

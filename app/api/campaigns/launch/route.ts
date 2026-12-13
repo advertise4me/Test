@@ -27,7 +27,34 @@ import { buildAdsManagerUrl, launchCampaign, type LaunchCreatedIds } from "@/lib
 // step shows and lets the user edit, carried through verbatim (not
 // re-resolved from the profile) so what they confirmed is what ships.
 
-function buildSuccessResponse(adAccountId: string, createdIds: LaunchCreatedIds, activated: boolean) {
+// Shown only when a stored Instagram actor id turned out to be unusable for
+// ads and got dropped (see mcp-server/meta-client.ts's createAdCreative) -
+// the launch still fully succeeded, just Facebook-only, so this is
+// informational, never an error.
+const INSTAGRAM_DROPPED_NOTE =
+  "This ad will only run on Facebook - the linked Instagram account couldn't be used for ads. " +
+  "Reconnect it from Settings > Connected accounts to also run on Instagram.";
+
+// Shown only when the user uploaded a 4:5 and/or 9:16 image alongside the
+// required 1:1 one (CampaignWidget.tsx's Creative step) - those extra
+// images are uploaded and stored on Meta (so never silently dropped), but
+// ad delivery still only ever uses the 1:1 image as the creative's single
+// imageHash (see lib/campaignLaunchPayload.ts's buildLaunchBundleInput).
+// Full per-placement delivery is a later phase.
+const ADDITIONAL_IMAGES_NOTE =
+  "Only the square (1:1) image is used for this ad right now - the extra format(s) you added are saved but not " +
+  "yet shown to people; per-placement delivery is coming in a future update.";
+
+function buildSuccessResponse(
+  adAccountId: string,
+  createdIds: LaunchCreatedIds,
+  activated: boolean,
+  hasAdditionalImages: boolean,
+) {
+  const notes = [
+    ...(createdIds.instagramActorIdRejected ? [INSTAGRAM_DROPPED_NOTE] : []),
+    ...(hasAdditionalImages ? [ADDITIONAL_IMAGES_NOTE] : []),
+  ];
   return NextResponse.json({
     status: "complete" as const,
     campaignId: createdIds.campaignId,
@@ -36,6 +63,7 @@ function buildSuccessResponse(adAccountId: string, createdIds: LaunchCreatedIds,
     adId: createdIds.adId,
     live: activated && Boolean(createdIds.activated?.campaign && createdIds.activated?.adSet && createdIds.activated?.ad),
     adsManagerUrl: buildAdsManagerUrl(adAccountId, createdIds.campaignId as string),
+    ...(notes.length > 0 ? { note: notes.join(" ") } : {}),
   });
 }
 
@@ -90,6 +118,7 @@ export async function POST(req: NextRequest) {
       mediaKind: payload.mediaKind,
       mediaRef: payload.mediaRef,
       videoThumbnailHash: payload.videoThumbnailHash,
+      additionalImageHashes: payload.additionalImageHashes,
       headline: payload.headline,
       primaryText: payload.primaryText,
     },
@@ -152,5 +181,10 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  return buildSuccessResponse(account.adAccountId, outcome.createdIds, activate);
+  return buildSuccessResponse(
+    account.adAccountId,
+    outcome.createdIds,
+    activate,
+    Boolean(payload.additionalImageHashes?.fourFive || payload.additionalImageHashes?.nineSixteen),
+  );
 }

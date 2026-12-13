@@ -61,6 +61,21 @@ export const campaignLaunchRequestSchema = z
     // still-frame thumbnail image hash (see lib/creativeSpec.ts's
     // generateVideoThumbnail).
     videoThumbnailHash: z.string().trim().min(1).optional().nullable(),
+    // Up to two extra image uploads for Meta's other basic placement shapes
+    // (new-campaign-widget spec, Creative step) alongside the required 1:1
+    // mediaRef above - 4:5 (fourFive) and 9:16 (nineSixteen), each optional
+    // and independently removable. Image-only; ignored for a video
+    // mediaKind. Already uploaded to Meta (see app/api/media/upload/
+    // route.ts) by the time they reach here, so these are just hashes.
+    // Accepted and stored, but NOT currently wired into ad delivery - see
+    // lib/campaignLaunchPayload.ts's buildLaunchBundleInput, which only
+    // ever uses mediaRef (the 1:1 image) as the creative's imageHash.
+    additionalImageHashes: z
+      .object({
+        fourFive: z.string().trim().min(1).optional(),
+        nineSixteen: z.string().trim().min(1).optional(),
+      })
+      .optional(),
     headline: z.string().trim().max(40).optional(),
     primaryText: z.string().trim().min(1, "Ad copy is required.").max(300),
     // The two widget step-5 checkboxes/buttons: both must be true for the

@@ -3,7 +3,7 @@ import { prisma } from "@/lib/db";
 import { AdminAccessError, requireAdminUserId } from "@/lib/admin";
 import { resolvePageInstagramIdentity } from "@/lib/adAccountAccess";
 import { normalizeAdAccountId } from "@/mcp-server/meta-client";
-import { defaultBusinessName, seedBusinessProfileIfMissing } from "@/lib/businessProfile";
+import { backfillBusinessNameFromPage, defaultBusinessName, seedBusinessProfileIfMissing } from "@/lib/businessProfile";
 
 // Creates/updates an AdAccountAssignment row. userEmail present -> assign
 // (or reassign, if the row already belongs to someone else); userEmail null
@@ -118,6 +118,16 @@ export async function POST(req: NextRequest) {
   await seedBusinessProfileIfMissing(targetUser.id, {
     businessName: defaultBusinessName(cachedPageName ?? null, cachedName),
   });
+
+  // Separately backfills businessName whenever a Page name becomes known on
+  // an assignment that already has a BusinessProfile row with no name on
+  // it yet (Dec 2026 bug fix - see backfillBusinessNameFromPage) - e.g. the
+  // ad account was assigned first and the Page attached in a later call.
+  // A no-op whenever seedBusinessProfileIfMissing above already set a name,
+  // or the user already has a real one.
+  if (cachedPageName) {
+    await backfillBusinessNameFromPage(targetUser.id, cachedPageName);
+  }
 
   return NextResponse.json({ ok: true, assignedToEmail: targetUser.email });
 }

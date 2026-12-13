@@ -334,6 +334,70 @@ describe("launchCampaignBundle", () => {
     expect("instagram_actor_id" in objectStorySpec).toBe(false);
   });
 
+  // Real production bug (Dec 2026): a stored instagramUserId can be non-null
+  // but still unusable for ads - e.g. the Page's organic-only linked IG
+  // account was never shared as an advertising asset with the Business
+  // Manager - and Meta rejects it with "(#100) Param instagram_actor_id must
+  // be a valid Instagram account id". createAdCreative must retry page-only
+  // rather than failing the whole launch over a placement that can't
+  // deliver anyway.
+  it("retries the creative page-only and succeeds when Meta rejects the stored instagram_actor_id as invalid", async () => {
+    let adcreativesCalls = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
+      if (url.includes("/adsets")) return jsonResponse({ id: "adset_1" });
+      if (url.includes("/adcreatives")) {
+        adcreativesCalls += 1;
+        if (adcreativesCalls === 1) {
+          return jsonResponse(
+            { error: { message: "(#100) Param instagram_actor_id must be a valid Instagram account id", code: 100, type: "OAuthException" } },
+            false,
+          );
+        }
+        return jsonResponse({ id: "creative_1" });
+      }
+      if (url.includes("/ads")) return jsonResponse({ id: "ad_1" });
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    const result = await launchCampaignBundle(config, baseInput({ pageId: "page_42", instagramActorId: "ig_bad" }));
+
+    expect(result).toEqual({
+      campaignId: "campaign_1",
+      adSetId: "adset_1",
+      creativeId: "creative_1",
+      adId: "ad_1",
+      instagramActorIdRejected: true,
+    });
+    expect(adcreativesCalls).toBe(2);
+
+    const creativeCalls = fetchMock.mock.calls.filter(([url]) => (url as string).includes("/adcreatives"));
+    const firstSpec = JSON.parse(new URLSearchParams(String(creativeCalls[0][1]?.body)).get("object_story_spec") as string);
+    expect(firstSpec.instagram_actor_id).toBe("ig_bad");
+    const secondSpec = JSON.parse(new URLSearchParams(String(creativeCalls[1][1]?.body)).get("object_story_spec") as string);
+    expect("instagram_actor_id" in secondSpec).toBe(false);
+    expect(secondSpec.page_id).toBe("page_42");
+  });
+
+  it("does not retry, and surfaces the real error, when the creative fails for an unrelated reason", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
+      if (url.includes("/adsets")) return jsonResponse({ id: "adset_1" });
+      if (url.includes("/adcreatives")) {
+        return jsonResponse({ error: { message: "Invalid image hash.", code: 100, type: "OAuthException" } }, false);
+      }
+      if (url.includes("/ads")) return jsonResponse({ id: "ad_1" });
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    const result = await launchCampaignBundle(config, baseInput({ pageId: "page_42", instagramActorId: "ig_actor_1" }));
+
+    expect(result.failedStep).toBe("creative");
+    expect(result.error).toBe("Invalid image hash.");
+    const adcreativesCalls = fetchMock.mock.calls.filter(([url]) => (url as string).includes("/adcreatives"));
+    expect(adcreativesCalls).toHaveLength(1);
+  });
+
   it("fails the creative step in plain language when no Facebook Page is linked", async () => {
     fetchMock.mockImplementation(async (url: string) => {
       if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
