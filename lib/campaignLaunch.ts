@@ -46,6 +46,8 @@ export interface LaunchCampaignParams {
   config: MetaClientConfig;
   bundle: LaunchBundleBase;
   pageId: string;
+  /** The Page's linked Instagram Business Account id, if any - see lib/adAccountAccess.ts's resolvePageInstagramIdentity. */
+  instagramActorId?: string;
   /** Only ever proceeds to activation if true - the caller is responsible for requiring both goLive AND confirmedSpend before setting this. */
   activate: boolean;
 }
@@ -150,6 +152,7 @@ async function runCreationAndActivation(
   config: MetaClientConfig,
   bundle: LaunchBundleBase,
   pageId: string,
+  instagramActorId: string | undefined,
   activate: boolean,
   resume: LaunchCreatedIds,
 ): Promise<Omit<LaunchCampaignOutcome, "repeat">> {
@@ -159,6 +162,7 @@ async function runCreationAndActivation(
     const result = await launchCampaignBundle(config, {
       ...bundle,
       pageId,
+      instagramActorId,
       existingCampaignId: createdIds.campaignId,
       existingAdSetId: createdIds.adSetId,
       existingCreativeId: createdIds.creativeId,
@@ -256,7 +260,14 @@ export async function launchCampaign(params: LaunchCampaignParams): Promise<Laun
   }
 
   const resume = asCreatedIds(row.createdIds);
-  const outcome = await runCreationAndActivation(params.config, params.bundle, params.pageId, params.activate, resume);
+  const outcome = await runCreationAndActivation(
+    params.config,
+    params.bundle,
+    params.pageId,
+    params.instagramActorId,
+    params.activate,
+    resume,
+  );
 
   await prisma.campaignLaunch.update({
     where: { id: row.id },

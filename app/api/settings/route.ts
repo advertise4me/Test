@@ -46,7 +46,14 @@ export async function GET() {
         }
       : null,
     adAccountAssignment: assignment
-      ? { assigned: true, adAccountId: assignment.adAccountId, adAccountName: assignment.adAccountName }
+      ? {
+          assigned: true,
+          adAccountId: assignment.adAccountId,
+          adAccountName: assignment.adAccountName,
+          pageId: assignment.pageId,
+          pageName: assignment.pageName,
+          instagramUsername: assignment.instagramUsername,
+        }
       : { assigned: false },
     spendingControls: {
       monthlySpendCap: user.monthlySpendCap,

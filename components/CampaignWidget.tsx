@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, ChevronLeft, FileText, Globe, ImageUp, MessageCircle, Phone, X } from "lucide-react";
 import { dashboardIconStrokeWidth } from "@/lib/theme/dashboard";
+import ChoosePageModal from "@/components/dashboard/ChoosePageModal";
 import {
   CAMPAIGN_GOALS,
   getBudgetSuggestions,
@@ -100,7 +101,11 @@ interface LaunchError {
   message: string;
   /** True when something was already created and a same-step retry can pick up where it left off (lib/campaignLaunch.ts resumes from the stored createdIds either way - this only changes the button label/framing). */
   retryable: boolean;
+  /** Set when the server's error has a known actionable fix - see lib/pageAssignmentGate.ts's PAGE_NOT_ASSIGNED_CODE. */
+  code?: string;
 }
+
+const PAGE_NOT_ASSIGNED_CODE = "page_not_assigned";
 
 const GOAL_ICONS: Record<CampaignGoal, typeof Phone> = {
   calls: Phone,
@@ -244,6 +249,7 @@ export default function CampaignWidget({
   // target (a retry re-sends the same goLive intent the failed attempt had).
   const [launching, setLaunching] = useState<"paused" | "live" | null>(null);
   const [launchError, setLaunchError] = useState<LaunchError | null>(null);
+  const [showPagePicker, setShowPagePicker] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Live testing found that dropping a file onto the upload box "didn't
   // work": preventDefault was already in place on both onDragOver and
@@ -627,6 +633,7 @@ export default function CampaignWidget({
         setLaunchError({
           message: data.error || "Something went wrong talking to Meta.",
           retryable: data.status === "partial",
+          code: data.code,
         });
         return;
       }
@@ -1123,10 +1130,32 @@ export default function CampaignWidget({
               <span>
                 {launchError.message}
                 {launchError.retryable ? " Whatever was already created stays paused - pick a button above to retry." : ""}
+                {launchError.code === PAGE_NOT_ASSIGNED_CODE && (
+                  <>
+                    {" "}
+                    <button
+                      type="button"
+                      onClick={() => setShowPagePicker(true)}
+                      className="font-semibold underline underline-offset-2"
+                    >
+                      Choose Facebook Page
+                    </button>
+                  </>
+                )}
               </span>
             </div>
           )}
         </div>
+      )}
+
+      {showPagePicker && (
+        <ChoosePageModal
+          onClose={() => setShowPagePicker(false)}
+          onAssigned={() => {
+            setShowPagePicker(false);
+            setLaunchError(null);
+          }}
+        />
       )}
 
       {step < 4 && (

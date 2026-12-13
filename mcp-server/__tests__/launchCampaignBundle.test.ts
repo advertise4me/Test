@@ -294,6 +294,46 @@ describe("launchCampaignBundle", () => {
     expect(objectStorySpec.link_data).toBeUndefined();
   });
 
+  // Instagram identity (Dec 2026 fix, point 3): the Page's linked Instagram
+  // Business Account id, when resolved and stored on AdAccountAssignment,
+  // must reach Meta as object_story_spec.instagram_actor_id alongside
+  // page_id - see lib/adAccountAccess.ts's resolvePageInstagramIdentity.
+  it("includes instagram_actor_id in the creative's object_story_spec when an Instagram account is linked", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
+      if (url.includes("/adsets")) return jsonResponse({ id: "adset_1" });
+      if (url.includes("/adcreatives")) return jsonResponse({ id: "creative_1" });
+      if (url.includes("/ads")) return jsonResponse({ id: "ad_1" });
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    await launchCampaignBundle(config, baseInput({ pageId: "page_42", instagramActorId: "ig_actor_1" }));
+
+    const creativeCall = fetchMock.mock.calls.find(([url]) => (url as string).includes("/adcreatives"));
+    const params = new URLSearchParams(String(creativeCall?.[1]?.body));
+    const objectStorySpec = JSON.parse(params.get("object_story_spec") as string);
+    expect(objectStorySpec.page_id).toBe("page_42");
+    expect(objectStorySpec.instagram_actor_id).toBe("ig_actor_1");
+  });
+
+  it("omits instagram_actor_id entirely (not null) when no Instagram account is linked", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });
+      if (url.includes("/adsets")) return jsonResponse({ id: "adset_1" });
+      if (url.includes("/adcreatives")) return jsonResponse({ id: "creative_1" });
+      if (url.includes("/ads")) return jsonResponse({ id: "ad_1" });
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    await launchCampaignBundle(config, baseInput({ pageId: "page_42", instagramActorId: undefined }));
+
+    const creativeCall = fetchMock.mock.calls.find(([url]) => (url as string).includes("/adcreatives"));
+    const params = new URLSearchParams(String(creativeCall?.[1]?.body));
+    const objectStorySpec = JSON.parse(params.get("object_story_spec") as string);
+    expect(objectStorySpec.page_id).toBe("page_42");
+    expect("instagram_actor_id" in objectStorySpec).toBe(false);
+  });
+
   it("fails the creative step in plain language when no Facebook Page is linked", async () => {
     fetchMock.mockImplementation(async (url: string) => {
       if (url.includes("/campaigns")) return jsonResponse({ id: "campaign_1" });

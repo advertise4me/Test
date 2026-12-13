@@ -1,6 +1,6 @@
 import "server-only";
 import { prisma } from "@/lib/db";
-import { normalizeAdAccountId } from "@/mcp-server/meta-client";
+import { MetaApiError, getPageInstagramAccount, normalizeAdAccountId } from "@/mcp-server/meta-client";
 
 // Phase A of the Business-Manager-system-user-token migration (see
 // AGENTS.md). Every Meta API call for every user now goes through exactly
@@ -32,6 +32,9 @@ export interface AdAccountAssignmentInfo {
   /** The client's Facebook Page, if the admin has assigned one yet - see AdAccountAssignment. */
   pageId: string | null;
   pageName: string | null;
+  /** The Page's linked Instagram Business Account, if any - see resolvePageInstagramIdentity below. */
+  instagramUserId: string | null;
+  instagramUsername: string | null;
   assignedAt: Date;
 }
 
@@ -59,6 +62,8 @@ export async function getUserAdAccountAssignment(userId: string): Promise<AdAcco
     adAccountName: assignment.adAccountName,
     pageId: assignment.pageId,
     pageName: assignment.pageName,
+    instagramUserId: assignment.instagramUserId,
+    instagramUsername: assignment.instagramUsername,
     assignedAt: assignment.assignedAt,
   };
 }
@@ -69,6 +74,9 @@ export interface ResolvedAdAccount {
   /** The client's Facebook Page, if the admin has assigned one yet. Required to create an ad/creative. */
   pageId: string | null;
   pageName: string | null;
+  /** The Page's linked Instagram Business Account, if any. */
+  instagramUserId: string | null;
+  instagramUsername: string | null;
   accessToken: string;
 }
 
@@ -87,6 +95,37 @@ export async function resolveUserAdAccount(userId: string): Promise<ResolvedAdAc
     adAccountName: assignment.adAccountName,
     pageId: assignment.pageId,
     pageName: assignment.pageName,
+    instagramUserId: assignment.instagramUserId,
+    instagramUsername: assignment.instagramUsername,
     accessToken: getMetaSystemUserToken(),
   };
+}
+
+export interface PageInstagramIdentity {
+  instagramUserId: string | null;
+  instagramUsername: string | null;
+}
+
+/**
+ * Looks up the Instagram Business Account linked to a Facebook Page, using
+ * the shared System User token - called whenever a Page is assigned,
+ * whether by the admin page or the self-service picker (see
+ * app/api/admin/ad-accounts/assignment/route.ts and
+ * app/api/meta/pages/assign/route.ts), so both paths store the same
+ * identity. Best-effort: a Meta API failure here (e.g. missing
+ * instagram_basic permission) never blocks the Page assignment itself -
+ * it just leaves the Instagram fields unset, same convention as the admin
+ * ad-accounts route treating the Pages call as optional.
+ */
+export async function resolvePageInstagramIdentity(pageId: string): Promise<PageInstagramIdentity> {
+  try {
+    const account = await getPageInstagramAccount(pageId, getMetaSystemUserToken());
+    return { instagramUserId: account?.id ?? null, instagramUsername: account?.username ?? null };
+  } catch (error) {
+    console.error("resolvePageInstagramIdentity: failed to look up linked Instagram account", {
+      pageId,
+      error: error instanceof MetaApiError ? error.message : (error as Error).message,
+    });
+    return { instagramUserId: null, instagramUsername: null };
+  }
 }

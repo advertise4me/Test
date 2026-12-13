@@ -166,7 +166,7 @@ export async function POST(req: NextRequest) {
   // Fail fast, before ever reaching Meta - see lib/pageAssignmentGate.ts.
   const pageCheck = checkPageAssignment(action.tool, account.pageId);
   if (!pageCheck.ok) {
-    return NextResponse.json({ error: pageCheck.error }, { status: 403 });
+    return NextResponse.json({ error: pageCheck.error, code: pageCheck.code }, { status: 403 });
   }
 
   let mcpSession: Awaited<ReturnType<typeof startMetaAdsMcpSession>>;
@@ -177,6 +177,7 @@ export async function POST(req: NextRequest) {
       // Per-user, resolved server-side from AdAccountAssignment - never
       // trusted from the client (same pattern as adAccountId above).
       pageId: account.pageId ?? undefined,
+      instagramActorId: account.instagramUserId ?? undefined,
     });
   } catch (error) {
     return NextResponse.json(

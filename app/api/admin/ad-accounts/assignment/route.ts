@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { AdminAccessError, requireAdminUserId } from "@/lib/admin";
+import { resolvePageInstagramIdentity } from "@/lib/adAccountAccess";
 import { normalizeAdAccountId } from "@/mcp-server/meta-client";
 import { defaultBusinessName, seedBusinessProfileIfMissing } from "@/lib/businessProfile";
 
@@ -49,6 +50,23 @@ export async function POST(req: NextRequest) {
   const cachedPageName =
     typeof pageName === "string" && pageName.trim().length > 0 ? pageName.trim() : cachedPageId === null ? null : undefined;
 
+  // Same undefined/null/value convention as cachedPageId above: a newly set
+  // Page gets a fresh Instagram lookup, an explicitly cleared Page clears
+  // Instagram too, and leaving the Page alone leaves Instagram alone.
+  let cachedInstagramUserId: string | null | undefined;
+  let cachedInstagramUsername: string | null | undefined;
+  if (cachedPageId === undefined) {
+    cachedInstagramUserId = undefined;
+    cachedInstagramUsername = undefined;
+  } else if (cachedPageId === null) {
+    cachedInstagramUserId = null;
+    cachedInstagramUsername = null;
+  } else {
+    const instagram = await resolvePageInstagramIdentity(cachedPageId);
+    cachedInstagramUserId = instagram.instagramUserId;
+    cachedInstagramUsername = instagram.instagramUsername;
+  }
+
   if (userEmail === null) {
     const existing = await prisma.adAccountAssignment.findUnique({ where: { adAccountId: normalizedAccountId } });
     if (!existing) {
@@ -74,6 +92,8 @@ export async function POST(req: NextRequest) {
       adAccountName: cachedName,
       pageId: cachedPageId ?? null,
       pageName: cachedPageName ?? null,
+      instagramUserId: cachedInstagramUserId ?? null,
+      instagramUsername: cachedInstagramUsername ?? null,
       userId: targetUser.id,
       assignedBy: adminUserId,
     },
@@ -81,6 +101,8 @@ export async function POST(req: NextRequest) {
       adAccountName: cachedName ?? undefined,
       pageId: cachedPageId,
       pageName: cachedPageName,
+      instagramUserId: cachedInstagramUserId,
+      instagramUsername: cachedInstagramUsername,
       userId: targetUser.id,
       assignedBy: adminUserId,
       assignedAt: new Date(),

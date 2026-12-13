@@ -75,7 +75,7 @@ export async function POST(req: NextRequest) {
 
   const pageCheck = checkPageAssignment("launch_campaign", account.pageId);
   if (!pageCheck.ok) {
-    return NextResponse.json({ error: pageCheck.error }, { status: 403 });
+    return NextResponse.json({ error: pageCheck.error, code: pageCheck.code }, { status: 403 });
   }
 
   const profile = await getBusinessProfile(userId);
@@ -106,6 +106,7 @@ export async function POST(req: NextRequest) {
       config: { accessToken: account.accessToken, adAccountId: account.adAccountId },
       bundle,
       pageId: account.pageId as string,
+      instagramActorId: account.instagramUserId ?? undefined,
       activate,
     });
   } catch (error) {

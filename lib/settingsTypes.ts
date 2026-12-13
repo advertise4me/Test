@@ -23,8 +23,19 @@ export interface SettingsResponse {
   // Replaces the old per-user metaConnection field (Phase C - see
   // AGENTS.md): which ad account a client sees is now admin-assigned
   // (AdAccountAssignment, Phase A/B), read-only from the client's side.
+  // pageId/pageName/instagramUsername are the one piece of this row the
+  // client CAN now change themselves - see ConnectedAccountSection.tsx's
+  // self-service "Choose Facebook Page" picker (additive to the admin-only
+  // assignment page).
   adAccountAssignment:
-    | { assigned: true; adAccountId: string; adAccountName: string | null }
+    | {
+        assigned: true;
+        adAccountId: string;
+        adAccountName: string | null;
+        pageId: string | null;
+        pageName: string | null;
+        instagramUsername: string | null;
+      }
     | { assigned: false };
   spendingControls: {
     monthlySpendCap: number | null;

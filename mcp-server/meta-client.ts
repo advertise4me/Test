@@ -158,6 +158,26 @@ export async function listPages(config: Pick<MetaClientConfig, "accessToken">) {
   });
 }
 
+export interface MetaPageInstagramAccount {
+  id: string;
+  username: string;
+}
+
+/**
+ * The Instagram Business Account linked to a Facebook Page, if any. Null
+ * (not thrown) when the Page simply has no linked IG account - Meta omits
+ * the field entirely in that case, it isn't an error.
+ */
+export async function getPageInstagramAccount(
+  pageId: string,
+  accessToken: string,
+): Promise<MetaPageInstagramAccount | null> {
+  const result = await graphGet<{ instagram_business_account?: MetaPageInstagramAccount }>(`/${pageId}`, accessToken, {
+    fields: "instagram_business_account{id,username}",
+  });
+  return result.instagram_business_account ?? null;
+}
+
 export interface MetaAdAccountSummary {
   id: string;
   name: string | null;
@@ -610,6 +630,8 @@ export async function uploadAdVideo(config: MetaClientConfig, file: UploadedFile
 
 export interface CreateAdCreativeInput {
   pageId: string;
+  /** The Page's linked Instagram Business Account id, if any - see lib/adAccountAccess.ts's resolvePageInstagramIdentity. */
+  instagramActorId?: string;
   /** Where the ad's button/click sends people - a product or booking page URL. */
   link: string;
   /** Primary text. */
@@ -632,6 +654,14 @@ export async function createAdCreative(config: MetaClientConfig, input: CreateAd
     : undefined;
 
   const objectStorySpec: Record<string, unknown> = { page_id: input.pageId };
+  // Current Marketing API field for attributing the ad to a linked
+  // Instagram Business Account alongside the Page - see
+  // https://developers.facebook.com/docs/marketing-api/reference/ad-creative-object-story-spec.
+  // Omitted entirely (not sent as null) when the Page has no linked IG
+  // account, so Meta falls back to posting as the Page alone.
+  if (input.instagramActorId) {
+    objectStorySpec.instagram_actor_id = input.instagramActorId;
+  }
 
   if (input.videoId) {
     objectStorySpec.video_data = {
@@ -799,6 +829,8 @@ export interface LaunchCampaignBundleInput {
   };
   /** The connected Facebook Page to post the ad creative as. */
   pageId?: string;
+  /** The Page's linked Instagram Business Account id, if any - see lib/adAccountAccess.ts's resolvePageInstagramIdentity. */
+  instagramActorId?: string;
   /** Retry support (point 3 of the Dec 2026 bug fix): skip levels that already succeeded on a prior attempt. */
   existingCampaignId?: string;
   existingAdSetId?: string;
@@ -880,6 +912,7 @@ export async function launchCampaignBundle(
     try {
       const result = await createAdCreative(config, {
         pageId: input.pageId,
+        instagramActorId: input.instagramActorId,
         link: input.ad.link,
         message: input.ad.message,
         headline: input.ad.headline,

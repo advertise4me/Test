@@ -11,10 +11,16 @@ import "server-only";
 /** Write tools that build or post an ad creative - every one of them needs a Page. */
 export const PAGE_REQUIRED_TOOLS = new Set(["launch_campaign", "create_ad_creative"]);
 
-export const NO_PAGE_ASSIGNED_MESSAGE =
-  "Your Facebook Page hasn't been connected yet - contact support to finish setting this up.";
+// No longer a dead end ("contact support") - the review card now follows
+// this with an actionable "Choose Facebook Page" button/link that opens the
+// self-service picker (see components/dashboard/ChoosePageModal.tsx),
+// backed by PAGE_NOT_ASSIGNED_CODE below.
+export const NO_PAGE_ASSIGNED_MESSAGE = "Your Facebook Page hasn't been connected yet.";
 
-export type PageAssignmentCheck = { ok: true } | { ok: false; error: string };
+/** Machine-readable reason, alongside the plain-language message, so a client can offer an action (the self-service picker) instead of string-matching the message. */
+export const PAGE_NOT_ASSIGNED_CODE = "page_not_assigned";
+
+export type PageAssignmentCheck = { ok: true } | { ok: false; error: string; code: typeof PAGE_NOT_ASSIGNED_CODE };
 
 /**
  * Called right after resolving the user's ad account, before
@@ -25,7 +31,7 @@ export type PageAssignmentCheck = { ok: true } | { ok: false; error: string };
  */
 export function checkPageAssignment(tool: string, pageId: string | null): PageAssignmentCheck {
   if (PAGE_REQUIRED_TOOLS.has(tool) && !pageId) {
-    return { ok: false, error: NO_PAGE_ASSIGNED_MESSAGE };
+    return { ok: false, error: NO_PAGE_ASSIGNED_MESSAGE, code: PAGE_NOT_ASSIGNED_CODE };
   }
   return { ok: true };
 }

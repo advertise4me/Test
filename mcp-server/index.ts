@@ -40,6 +40,10 @@ const rawAdAccountId = process.env.META_AD_ACCOUNT_ID;
 // Optional - only needed by create_ad_creative. Not every connection has a
 // linked Page yet, so this doesn't block startup like the two above do.
 const pageId = process.env.META_PAGE_ID;
+// Optional - the Page's linked Instagram Business Account id, if any (see
+// lib/adAccountAccess.ts's resolvePageInstagramIdentity). Absent is normal -
+// plenty of Pages have no linked IG account - so this never blocks startup.
+const instagramActorId = process.env.META_INSTAGRAM_ACTOR_ID;
 
 if (!accessToken || !rawAdAccountId) {
   console.error(
@@ -557,6 +561,7 @@ server.registerTool(
       return toolResult(
         await createAdCreative(config, {
           pageId,
+          instagramActorId,
           link,
           message,
           headline,
@@ -720,6 +725,7 @@ server.registerTool(
           imageHash: args.image_hash,
         },
         pageId,
+        instagramActorId,
         existingCampaignId: args.existing_campaign_id,
         existingAdSetId: args.existing_ad_set_id,
         existingCreativeId: args.existing_creative_id,

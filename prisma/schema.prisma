@@ -113,6 +113,16 @@ model AdAccountAssignment {
   adAccountName String?
   pageId        String?
   pageName      String?
+  // The Page's linked Instagram Business Account (GET /{page_id}?fields=
+  // instagram_business_account{id,username}), looked up with the same
+  // System User token whenever pageId is set (admin assignment or the
+  // self-service picker - see lib/adAccountAccess.ts's
+  // resolvePageInstagramIdentity). Both nullable - a Page may have no linked
+  // IG account, and existing rows predate this lookup. Passed into ad
+  // creative creation as object_story_spec.instagram_actor_id when present
+  // (see mcp-server/meta-client.ts).
+  instagramUserId   String?
+  instagramUsername String?
   userId        String?
   user          User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
   assignedAt    DateTime  @default(now())
