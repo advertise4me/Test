@@ -68,6 +68,7 @@ Rules:
 - Never include predicted results, performance numbers, cost-per-result, reach, or impression estimates anywhere - no real estimate exists yet. Budgets describe spend only, never predicted outcomes.
 - Write in plain, encouraging, everyday language - no marketing jargon or acronyms (no CTR, CPC, CPA, ROAS, etc).
 - If an image is attached, base the ad copy on what's actually shown in it.
+- The business name is often the most informative thing you're given, especially when category/city/website are missing or generic - read it closely (e.g. "God and the Executive" reads as a faith/leadership book, not a generic business) and let it drive specific, concrete copy. Never default to generic filler like "see what we offer" or "find out why customers keep coming back" when the name itself suggests something concrete to say instead.
 - Output valid JSON and nothing else.`;
 
 const SYSTEM_PROMPT_ES = `Redactas sugerencias de presupuesto y el texto de un anuncio para la campaña de Meta (Facebook/Instagram) de un pequeño negocio, dentro de un asistente guiado para crear campañas. Una persona revisa y puede editar todo lo que escribas antes de publicar nada - nada se publica automáticamente.
@@ -80,11 +81,21 @@ Reglas:
 - Nunca incluyas resultados previstos, números de rendimiento, costo por resultado, ni estimaciones de alcance o impresiones - no existe ninguna estimación real todavía. Los presupuestos describen solo el gasto, nunca resultados previstos.
 - Escribe en un lenguaje claro, alentador y cotidiano - sin jerga de marketing ni siglas (sin CTR, CPC, CPA, ROAS, etc).
 - Si se adjunta una imagen, basa el texto del anuncio en lo que realmente se muestra en ella.
+- El nombre del negocio suele ser el dato más informativo que tienes, sobre todo cuando la categoría/ciudad/sitio web faltan o son genéricos - léelo con atención (por ejemplo, "God and the Executive" suena a un libro de fe/liderazgo, no a un negocio genérico) y deja que guíe un texto concreto y específico. Nunca recurras a frases genéricas como "conoce lo que ofrecemos" cuando el nombre ya sugiere algo concreto que decir.
 - Responde solo con JSON válido y nada más.`;
+
+/** True once category/city/website are all missing - the business name is then the only real signal available. */
+function hasSparseProfile(profile: DraftProfileInput): boolean {
+  return !profile.category && !profile.city && !profile.websiteUrl;
+}
 
 function buildUserText(profile: DraftProfileInput, goal: CampaignGoal, language: string): string {
   const preset = getCampaignGoalPreset(goal);
+  const sparse = hasSparseProfile(profile);
   if (language === "es") {
+    const sparseNote = sparse
+      ? "No hay casi ningún dato aparte del nombre del negocio - básate en lo que el nombre sugiere sobre lo que hace, en lugar de escribir algo genérico.\n\n"
+      : "";
     return [
       `Nombre del negocio: ${profile.businessName ?? "(no especificado)"}`,
       `Categoría: ${profile.category ?? "(no especificada)"}`,
@@ -93,9 +104,12 @@ function buildUserText(profile: DraftProfileInput, goal: CampaignGoal, language:
       `Teléfono: ${profile.phone ?? "(ninguno)"}`,
       `Objetivo de la campaña: ${preset.label}`,
       "",
-      "Escribe el texto del anuncio y sugiere presupuestos diarios (USD) para la campaña de este negocio.",
+      `${sparseNote}Escribe el texto del anuncio y sugiere presupuestos diarios (USD) para la campaña de este negocio.`,
     ].join("\n");
   }
+  const sparseNote = sparse
+    ? "There's almost no data here besides the business name - base the copy on what the name itself suggests the business does, rather than writing something generic.\n\n"
+    : "";
   return [
     `Business name: ${profile.businessName ?? "(not provided)"}`,
     `Category: ${profile.category ?? "(not provided)"}`,
@@ -104,7 +118,7 @@ function buildUserText(profile: DraftProfileInput, goal: CampaignGoal, language:
     `Phone: ${profile.phone ?? "(none)"}`,
     `Campaign goal: ${preset.label}`,
     "",
-    "Write the ad copy and suggest daily budgets (USD) for this business's campaign.",
+    `${sparseNote}Write the ad copy and suggest daily budgets (USD) for this business's campaign.`,
   ].join("\n");
 }
 
@@ -112,17 +126,91 @@ function stripCodeFence(text: string): string {
   return text.startsWith("```") ? text.replace(/^```(?:json)?\n?/, "").replace(/```$/, "") : text;
 }
 
+/** Keeps a logged raw response readable/bounded without truncating so hard a real bug becomes invisible. */
+const RAW_TEXT_LOG_LIMIT = 500;
+
+interface DraftLogContext {
+  userId: string;
+  goal: CampaignGoal;
+  language: string;
+  hasImage: boolean;
+  profileSparse: boolean;
+}
+
+/**
+ * The plain-language rule (never say *why* a fallback was used to the end
+ * user - see CampaignWidget.tsx) only applies to what the widget shows.
+ * Every outcome of a draft call - attempted or not, succeeded or not,
+ * validated or not - is logged here, in full, exactly once, right where
+ * it's decided, so a report of "I got generic fallback copy" is always
+ * diagnosable from server logs instead of another guessing round (same
+ * discipline as mcp-server/meta-client.ts's logRawMetaError).
+ */
+function logDraftOutcome(
+  context: DraftLogContext,
+  outcome:
+    | { attempted: false }
+    | { attempted: true; ok: false; stage: "api_call"; error: unknown }
+    | { attempted: true; ok: false; stage: "parse_or_validate"; rawText: string; issues?: unknown }
+    | { attempted: true; ok: true; draft: CampaignDraft },
+): void {
+  const base = {
+    userId: context.userId,
+    goal: context.goal,
+    language: context.language,
+    hasImage: context.hasImage,
+    profileSparse: context.profileSparse,
+    model: MODEL,
+  };
+  if (!outcome.attempted) {
+    console.error("campaign_draft: no ANTHROPIC_API_KEY set - using deterministic fallback, Claude was never called", base);
+    return;
+  }
+  if (!outcome.ok && outcome.stage === "api_call") {
+    console.error("campaign_draft: Claude API call failed - using deterministic fallback", {
+      ...base,
+      error: outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
+    });
+    return;
+  }
+  if (!outcome.ok && outcome.stage === "parse_or_validate") {
+    console.error("campaign_draft: Claude responded but its output failed JSON parsing or zod validation - using deterministic fallback", {
+      ...base,
+      rawTextPreview: outcome.rawText.slice(0, RAW_TEXT_LOG_LIMIT),
+      issues: outcome.issues,
+    });
+    return;
+  }
+  console.log("campaign_draft: Claude call succeeded and passed validation", {
+    ...base,
+    headline: outcome.draft.headline,
+    primaryText: outcome.draft.primaryText,
+  });
+}
+
 /**
  * Drafts budget suggestions + ad copy via one isolated Claude call (no
  * tools, no history). Falls back to a deterministic template - same shape
  * either way - whenever there's no API key, the request fails, or the
- * response doesn't pass zod validation; never throws.
+ * response doesn't pass zod validation; never throws. See logDraftOutcome
+ * above for the server-side logging that makes every one of those cases
+ * diagnosable without having to guess which one happened.
  */
 export async function generateCampaignDraft(input: GenerateCampaignDraftInput): Promise<CampaignDraft> {
   const fallback = getFallbackDraft(input.goal, input.profile.category, input.language);
+  const logContext: DraftLogContext = {
+    userId: input.userId,
+    goal: input.goal,
+    language: input.language,
+    hasImage: Boolean(input.imageBase64),
+    profileSparse: hasSparseProfile(input.profile),
+  };
 
   const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) return fallback;
+  if (!apiKey) {
+    logDraftOutcome(logContext, { attempted: false });
+    return fallback;
+  }
 
   const workspaceId = process.env.ANTHROPIC_WORKSPACE_ID;
   const anthropic = new Anthropic({
@@ -136,31 +224,53 @@ export async function generateCampaignDraft(input: GenerateCampaignDraftInput): 
     content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: input.imageBase64 } });
   }
 
+  let response: Anthropic.Message;
   try {
-    const response = await anthropic.messages.create({
+    response = await anthropic.messages.create({
       model: MODEL,
       max_tokens: 400,
       system: [{ type: "text", text: systemPrompt, cache_control: { type: "ephemeral" } }],
       messages: [{ role: "user", content }],
     });
-
-    logUsage({
-      userId: input.userId,
-      route: "campaign_draft",
-      model: MODEL,
-      inputTokens: response.usage?.input_tokens ?? 0,
-      outputTokens: response.usage?.output_tokens ?? 0,
-    });
-
-    const text = response.content
-      .filter((block): block is Anthropic.TextBlock => block.type === "text")
-      .map((block) => block.text)
-      .join("")
-      .trim();
-
-    const parsed = CampaignDraftSchema.safeParse(JSON.parse(stripCodeFence(text)));
-    return parsed.success ? parsed.data : fallback;
-  } catch {
+  } catch (error) {
+    logDraftOutcome(logContext, { attempted: true, ok: false, stage: "api_call", error });
     return fallback;
   }
+
+  logUsage({
+    userId: input.userId,
+    route: "campaign_draft",
+    model: MODEL,
+    inputTokens: response.usage?.input_tokens ?? 0,
+    outputTokens: response.usage?.output_tokens ?? 0,
+  });
+
+  const text = response.content
+    .filter((block): block is Anthropic.TextBlock => block.type === "text")
+    .map((block) => block.text)
+    .join("")
+    .trim();
+
+  let json: unknown;
+  try {
+    json = JSON.parse(stripCodeFence(text));
+  } catch {
+    logDraftOutcome(logContext, { attempted: true, ok: false, stage: "parse_or_validate", rawText: text });
+    return fallback;
+  }
+
+  const parsed = CampaignDraftSchema.safeParse(json);
+  if (!parsed.success) {
+    logDraftOutcome(logContext, {
+      attempted: true,
+      ok: false,
+      stage: "parse_or_validate",
+      rawText: text,
+      issues: parsed.error.issues,
+    });
+    return fallback;
+  }
+
+  logDraftOutcome(logContext, { attempted: true, ok: true, draft: parsed.data });
+  return parsed.data;
 }

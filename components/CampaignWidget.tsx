@@ -188,6 +188,13 @@ interface CampaignFormData {
   videoThumbnailHash: string | null;
   headline: string;
   primaryText: string;
+  /**
+   * Where the ad actually links to - every goal's ad currently sends this as
+   * its `link` (lib/campaignLaunchPayload.ts's buildLaunchBundleInput), and
+   * the launch route hard-rejects a missing one, so it has to be shown and
+   * editable before Review, not silently pulled from BusinessProfile.websiteUrl.
+   */
+  destinationUrl: string;
 }
 
 export default function CampaignWidget({
@@ -225,6 +232,7 @@ export default function CampaignWidget({
     videoThumbnailHash: null,
     headline: "",
     primaryText: "",
+    destinationUrl: "",
   });
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -237,6 +245,14 @@ export default function CampaignWidget({
   const [launching, setLaunching] = useState<"paused" | "live" | null>(null);
   const [launchError, setLaunchError] = useState<LaunchError | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Live testing found that dropping a file onto the upload box "didn't
+  // work": preventDefault was already in place on both onDragOver and
+  // onDrop (verified a real OS-level drop fires handleCreativeFile just
+  // fine), but the box gave zero visual feedback while a file was being
+  // dragged over it, so a user had no way to tell the drag had registered
+  // and assumed it was broken. This tracks whether a drag is currently over
+  // the box, purely to show that feedback.
+  const [creativeDragActive, setCreativeDragActive] = useState(false);
 
   // Where step (Phase 8): free-text box backing whichever granularity is
   // selected, its live autocomplete results, and a debounce handle - see
@@ -314,6 +330,10 @@ export default function CampaignWidget({
             initialData?.dailyBudget ??
             lastDailyBudget ??
             (data.defaultDailyBudgetCents != null ? data.defaultDailyBudgetCents / 100 : prev.dailyBudget),
+          // Only seed it if the user hasn't already typed something - a
+          // same-mount double-fire of this effect (e.g. React strict mode)
+          // must never clobber an edit the user already made.
+          destinationUrl: prev.destinationUrl === "" ? data.websiteUrl ?? "" : prev.destinationUrl,
         }));
 
         // The Where step's one-lookup pre-fill (new-campaign-widget spec,
@@ -582,6 +602,7 @@ export default function CampaignWidget({
         body: JSON.stringify({
           launchId,
           goal: form.goal,
+          destinationUrl: form.destinationUrl.trim(),
           location: {
             granularity: form.locationGranularity,
             country: form.locationCountry,
@@ -623,7 +644,7 @@ export default function CampaignWidget({
     draftBudgets ?? getBudgetSuggestions(category).map((amount) => ({ label: `$${amount}/day`, dailyUsd: amount, why: "" }));
   const canNext =
     step === 0
-      ? form.goal !== null
+      ? form.goal !== null && form.destinationUrl.trim().length > 0
       : step === 1
         ? isLocationSelectionComplete({
             granularity: form.locationGranularity,
@@ -674,27 +695,44 @@ export default function CampaignWidget({
       </p>
 
       {step === 0 && (
-        <div className="grid grid-cols-2 gap-2">
-          {CAMPAIGN_GOALS.map((goalPreset) => {
-            const Icon = GOAL_ICONS[goalPreset.goal];
-            const selected = form.goal === goalPreset.goal;
-            return (
-              <button
-                key={goalPreset.goal}
-                type="button"
-                onClick={() => setForm((f) => ({ ...f, goal: goalPreset.goal }))}
-                className="flex flex-col items-center gap-2 rounded-[var(--db-radius-card)] p-4 text-sm font-medium"
-                style={{
-                  background: selected ? "var(--db-accent)" : "var(--db-surface-2)",
-                  color: selected ? "#ffffff" : "var(--db-text-primary)",
-                  border: "var(--db-border-width) solid var(--db-border)",
-                }}
-              >
-                <Icon size={20} strokeWidth={dashboardIconStrokeWidth} />
-                {goalPreset.label}
-              </button>
-            );
-          })}
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-2">
+            {CAMPAIGN_GOALS.map((goalPreset) => {
+              const Icon = GOAL_ICONS[goalPreset.goal];
+              const selected = form.goal === goalPreset.goal;
+              return (
+                <button
+                  key={goalPreset.goal}
+                  type="button"
+                  onClick={() => setForm((f) => ({ ...f, goal: goalPreset.goal }))}
+                  className="flex flex-col items-center gap-2 rounded-[var(--db-radius-card)] p-4 text-sm font-medium"
+                  style={{
+                    background: selected ? "var(--db-accent)" : "var(--db-surface-2)",
+                    color: selected ? "#ffffff" : "var(--db-text-primary)",
+                    border: "var(--db-border-width) solid var(--db-border)",
+                  }}
+                >
+                  <Icon size={20} strokeWidth={dashboardIconStrokeWidth} />
+                  {goalPreset.label}
+                </button>
+              );
+            })}
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium" style={{ color: "var(--db-text-secondary)" }}>
+              Website URL
+            </label>
+            <input
+              value={form.destinationUrl}
+              onChange={(e) => setForm((f) => ({ ...f, destinationUrl: e.target.value }))}
+              placeholder="https://example.com"
+              className="w-full rounded-[var(--db-radius-pill)] px-4 py-2.5 text-sm focus:outline-none"
+              style={{ background: "var(--db-bg)", border: "var(--db-border-width) solid var(--db-border)", color: "var(--db-text-primary)" }}
+            />
+            <p className="mt-1 text-xs" style={{ color: "var(--db-text-secondary)" }}>
+              Where the ad sends people - pre-filled from your business profile, but check it&apos;s right before continuing.
+            </p>
+          </div>
         </div>
       )}
 
@@ -893,16 +931,31 @@ export default function CampaignWidget({
             </div>
           ) : (
             <div
-              onDragOver={(e) => e.preventDefault()}
+              onDragEnter={(e) => {
+                e.preventDefault();
+                setCreativeDragActive(true);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "copy";
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                setCreativeDragActive(false);
+              }}
               onDrop={(e) => {
                 e.preventDefault();
+                setCreativeDragActive(false);
                 const file = e.dataTransfer.files?.[0];
                 if (file) void handleCreativeFile(file);
               }}
-              className="flex flex-col items-center gap-2 rounded-[var(--db-radius-card)] px-4 py-6 text-center"
-              style={{ border: "var(--db-border-width) dashed var(--db-border)" }}
+              className="flex flex-col items-center gap-2 rounded-[var(--db-radius-card)] px-4 py-6 text-center transition-colors"
+              style={{
+                border: `var(--db-border-width) dashed ${creativeDragActive ? "var(--db-accent)" : "var(--db-border)"}`,
+                background: creativeDragActive ? "var(--db-surface-2)" : undefined,
+              }}
             >
-              <ImageUp size={22} strokeWidth={dashboardIconStrokeWidth} color="var(--db-text-secondary)" />
+              <ImageUp size={22} strokeWidth={dashboardIconStrokeWidth} color={creativeDragActive ? "var(--db-accent)" : "var(--db-text-secondary)"} />
               <p className="text-sm font-medium" style={{ color: "var(--db-text-primary)" }}>
                 Upload your ad image or video
               </p>
@@ -981,6 +1034,12 @@ export default function CampaignWidget({
               <dt style={{ color: "var(--db-text-secondary)" }}>Goal</dt>
               <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
                 {preset?.label ?? "—"}
+              </dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt style={{ color: "var(--db-text-secondary)" }}>Destination</dt>
+              <dd className="truncate text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+                {form.destinationUrl || "—"}
               </dd>
             </div>
             <div className="flex justify-between gap-3">

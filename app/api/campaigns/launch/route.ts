@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUserId } from "@/lib/session";
 import { resolveUserAdAccount } from "@/lib/adAccountAccess";
 import { checkPageAssignment } from "@/lib/pageAssignmentGate";
-import { getBusinessProfile, saveLastCampaignDefaults } from "@/lib/businessProfile";
+import { getBusinessProfile, saveLastCampaignDefaults, updateWebsiteUrl } from "@/lib/businessProfile";
 import { campaignLaunchRequestSchema } from "@/lib/campaignSchema";
 import { buildLaunchBundleInput } from "@/lib/campaignLaunchPayload";
 import { buildAdsManagerUrl, launchCampaign, type LaunchCreatedIds } from "@/lib/campaignLaunch";
@@ -16,12 +16,16 @@ import { buildAdsManagerUrl, launchCampaign, type LaunchCreatedIds } from "@/lib
 // createCampaign/createAdSet/createAdCreative/createAd/launchCampaignBundle,
 // through lib/campaignLaunch.ts's idempotent orchestration.
 //
-// Every value that actually reaches Meta (ad account, Page, access token,
-// business website link) is resolved server-side from the logged-in
-// session - the request body only ever supplies what the widget itself
-// collected (goal/city/budget/creative/copy) plus the client-generated
-// launchId, exactly the same trust boundary app/api/meta/confirm-action/
-// route.ts already enforces for the chat flow.
+// Every value that actually reaches Meta (ad account, Page, access token) is
+// resolved server-side from the logged-in session - the request body only
+// ever supplies what the widget itself collected (goal/destination
+// URL/city/budget/creative/copy) plus the client-generated launchId, same
+// trust boundary app/api/meta/confirm-action/route.ts already enforces for
+// the chat flow. The destination URL is the one exception worth calling
+// out: it used to be pulled from BusinessProfile.websiteUrl with no way for
+// the user to see or correct it before launch - it's now a value the Goal
+// step shows and lets the user edit, carried through verbatim (not
+// re-resolved from the profile) so what they confirmed is what ships.
 
 function buildSuccessResponse(adAccountId: string, createdIds: LaunchCreatedIds, activated: boolean) {
   return NextResponse.json({
@@ -75,17 +79,11 @@ export async function POST(req: NextRequest) {
   }
 
   const profile = await getBusinessProfile(userId);
-  const websiteUrl = profile?.websiteUrl?.trim();
-  if (!websiteUrl) {
-    return NextResponse.json(
-      { error: "Add a website URL to your business profile before launching a campaign." },
-      { status: 400 },
-    );
-  }
 
   const bundle = buildLaunchBundleInput(
     {
       goal: payload.goal,
+      destinationUrl: payload.destinationUrl,
       location: payload.location,
       locationLabel: payload.locationLabel,
       dailyBudget: payload.dailyBudget,
@@ -95,7 +93,7 @@ export async function POST(req: NextRequest) {
       headline: payload.headline,
       primaryText: payload.primaryText,
     },
-    { businessName: profile?.businessName ?? null, websiteUrl },
+    { businessName: profile?.businessName ?? null },
   );
 
   const activate = payload.goLive && payload.confirmedSpend;
@@ -142,6 +140,15 @@ export async function POST(req: NextRequest) {
     }).catch((error) => {
       console.error("campaigns/launch: failed to save last campaign defaults", error);
     });
+
+    // Carries the user's confirmed/corrected destination forward so the
+    // next campaign's Goal step pre-fills from it instead of repeating
+    // whatever BusinessProfile.websiteUrl was wrong before.
+    if (payload.destinationUrl !== profile?.websiteUrl) {
+      await updateWebsiteUrl(userId, payload.destinationUrl).catch((error) => {
+        console.error("campaigns/launch: failed to update business profile website url", error);
+      });
+    }
   }
 
   return buildSuccessResponse(account.adAccountId, outcome.createdIds, activate);

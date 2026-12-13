@@ -39,6 +39,11 @@ export const campaignLaunchRequestSchema = z
     // this makes the endpoint idempotent.
     launchId: z.string().uuid(),
     goal: z.custom<CampaignGoal>(isCampaignGoal, { message: "A valid campaign goal is required." }),
+    // Confirmed/edited by the user on the widget's Goal step (step 1) -
+    // every goal's ad sends this as its link (lib/campaignLaunchPayload.ts),
+    // so it's required here rather than silently falling back to
+    // BusinessProfile.websiteUrl server-side.
+    destinationUrl: z.string().trim().min(1, "A destination URL is required."),
     location: locationSelectionSchema,
     // Plain-language place name for the chosen location (e.g. "Miami, FL",
     // "Florida", "United States") - drives campaign/ad-set naming and the

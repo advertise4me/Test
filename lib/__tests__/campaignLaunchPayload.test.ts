@@ -19,6 +19,7 @@ function cityLocation(radiusMiles = 10): LocationTargetingSelection {
 function baseImagePayload() {
   return {
     goal: "calls" as const,
+    destinationUrl: "https://joespizza.example",
     location: cityLocation(),
     locationLabel: "Miami, FL",
     dailyBudget: 25,
@@ -29,7 +30,7 @@ function baseImagePayload() {
   };
 }
 
-const business = { businessName: "Joe's Pizza", websiteUrl: "https://joespizza.example" };
+const business = { businessName: "Joe's Pizza" };
 
 describe("buildLaunchBundleInput", () => {
   it("converts the dollar daily budget to minor units (cents) on the ad set", () => {
@@ -68,13 +69,13 @@ describe("buildLaunchBundleInput", () => {
     expect(bundle.ad.imageHash).toBeUndefined();
   });
 
-  it("uses the business profile's website as the ad's link", () => {
-    const bundle = buildLaunchBundleInput(baseImagePayload(), business);
-    expect(bundle.ad.link).toBe("https://joespizza.example");
+  it("uses the payload's confirmed destination URL as the ad's link, not a business-profile value", () => {
+    const bundle = buildLaunchBundleInput({ ...baseImagePayload(), destinationUrl: "https://corrected.example" }, business);
+    expect(bundle.ad.link).toBe("https://corrected.example");
   });
 
   it("falls back to a generic campaign name when no business name is set", () => {
-    const bundle = buildLaunchBundleInput(baseImagePayload(), { businessName: null, websiteUrl: business.websiteUrl });
+    const bundle = buildLaunchBundleInput(baseImagePayload(), { businessName: null });
     expect(bundle.campaign.name).toContain("New campaign");
   });
 

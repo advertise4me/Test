@@ -12,6 +12,8 @@ import type { LaunchCampaignBundleInput } from "@/mcp-server/meta-client";
 
 export interface CampaignLaunchPayload {
   goal: CampaignGoal;
+  /** Confirmed/edited by the user on the Goal step - sent as the ad's link, whatever the goal (new-campaign-widget spec, section 3, step 1). */
+  destinationUrl: string;
   /** The Where step's granularity selection (new-campaign-widget spec, Phase 8) - feeds buildLocationTargeting below. */
   location: LocationTargetingSelection;
   /** Plain-language place name (e.g. "Miami, FL") - naming/display only, never fed into targeting. */
@@ -28,8 +30,6 @@ export interface CampaignLaunchPayload {
 
 export interface LaunchBusinessContext {
   businessName: string | null;
-  /** Required - the route rejects the request earlier if this is missing. */
-  websiteUrl: string;
 }
 
 export type LaunchBundleBase = Omit<
@@ -72,7 +72,7 @@ export function buildLaunchBundleInput(
     },
     ad: {
       name: `${baseName} - Ad 1`,
-      link: business.websiteUrl,
+      link: payload.destinationUrl,
       message: payload.primaryText,
       headline,
       callToAction: preset.ctaType,

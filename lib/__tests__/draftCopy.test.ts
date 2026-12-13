@@ -78,10 +78,13 @@ describe("generateCampaignDraft", () => {
     logUsageMock.mockReset();
     process.env.ANTHROPIC_API_KEY = "test-key";
     delete process.env.ANTHROPIC_WORKSPACE_ID;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
   });
 
   afterEach(() => {
     delete process.env.ANTHROPIC_API_KEY;
+    vi.restoreAllMocks();
   });
 
   it("falls back to the deterministic template without calling Claude when there's no API key", async () => {
@@ -180,6 +183,75 @@ describe("generateCampaignDraft", () => {
     });
     const result = await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "test-user" });
     expect(result).toEqual(VALID_DRAFT);
+  });
+
+  // Phase 9 bug fix: a user got back generic fallback-shaped copy with no
+  // way to tell from the logs whether Claude was ever called, succeeded, or
+  // failed validation. Every outcome now logs exactly once with enough
+  // detail to diagnose which of those happened without another guessing
+  // round - these pin that logging down so it can't silently regress again.
+  describe("diagnosable logging (no silent fallback)", () => {
+    it("logs clearly when there's no API key, so a fallback is never mistaken for a real Claude failure", async () => {
+      delete process.env.ANTHROPIC_API_KEY;
+      await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "user-abc" });
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining("no ANTHROPIC_API_KEY"),
+        expect.objectContaining({ userId: "user-abc", goal: "calls" }),
+      );
+    });
+
+    it("logs the actual API error when the Claude call throws", async () => {
+      createMock.mockRejectedValue(new Error("rate limited"));
+      await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "user-abc" });
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining("Claude API call failed"),
+        expect.objectContaining({ userId: "user-abc", error: "rate limited" }),
+      );
+    });
+
+    it("logs the raw response text when it isn't valid JSON", async () => {
+      createMock.mockResolvedValue({ content: [{ type: "text", text: "not json at all" }] });
+      await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "user-abc" });
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining("failed JSON parsing or zod validation"),
+        expect.objectContaining({ rawTextPreview: "not json at all" }),
+      );
+    });
+
+    it("logs the zod issues and raw response when the shape doesn't validate", async () => {
+      createMock.mockResolvedValue(textResponse({ budgets: [], primaryText: "x", headline: "x", cta: "x", audienceNote: "x" }));
+      await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "user-abc" });
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining("failed JSON parsing or zod validation"),
+        expect.objectContaining({ issues: expect.any(Array) }),
+      );
+    });
+
+    it("logs success with the drafted headline/body when everything works", async () => {
+      createMock.mockResolvedValue(textResponse(VALID_DRAFT));
+      await generateCampaignDraft({ profile: PROFILE, goal: "calls", language: "en", userId: "user-abc" });
+      expect(console.log).toHaveBeenCalledWith(
+        expect.stringContaining("succeeded and passed validation"),
+        expect.objectContaining({ headline: VALID_DRAFT.headline, primaryText: VALID_DRAFT.primaryText }),
+      );
+    });
+  });
+
+  describe("sparse BusinessProfile data", () => {
+    it("tells the model to lean on the business name when category/city/website are all missing", async () => {
+      createMock.mockResolvedValue(textResponse(VALID_DRAFT));
+      const sparseProfile = { businessName: "God and the Executive", category: null, city: null, websiteUrl: null, phone: null };
+      await generateCampaignDraft({ profile: sparseProfile, goal: "website", language: "en", userId: "test-user" });
+      const promptText = createMock.mock.calls[0][0].messages[0].content[0].text as string;
+      expect(promptText).toContain("almost no data here besides the business name");
+    });
+
+    it("doesn't add the sparse-profile note when the profile actually has data", async () => {
+      createMock.mockResolvedValue(textResponse(VALID_DRAFT));
+      await generateCampaignDraft({ profile: PROFILE, goal: "website", language: "en", userId: "test-user" });
+      const promptText = createMock.mock.calls[0][0].messages[0].content[0].text as string;
+      expect(promptText).not.toContain("almost no data here besides the business name");
+    });
   });
 });
 

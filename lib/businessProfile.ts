@@ -95,6 +95,18 @@ export async function confirmBusinessProfile(
 }
 
 /**
+ * Carries a launch's confirmed/corrected destination URL (new-campaign-
+ * widget spec, section 3, step 1) forward onto the profile, so the next
+ * campaign's Goal step pre-fills from the corrected value instead of
+ * repeating whatever was wrong before. Best-effort, same convention as
+ * saveLastCampaignDefaults below - called from the launch route only after
+ * a successful launch, never blocking it.
+ */
+export async function updateWebsiteUrl(userId: string, websiteUrl: string): Promise<void> {
+  await prisma.businessProfile.update({ where: { userId }, data: { websiteUrl } });
+}
+
+/**
  * Saves the widget's last successful campaign (goal, location, budget,
  * etc.) so the next campaign can be prefilled from it.
  *
