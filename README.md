@@ -27,10 +27,10 @@ decrypted only when a request needs it.
 - **`app/chat/page.tsx`** - chat UI. Keeps conversation history in browser
   state and resends it with every request (no server-side chat history).
 - **`app/api/chat/route.ts`** - looks up the logged-in user's `MetaConnection`,
-  decrypts the token, spawns the local MCP server as a child process (passing
-  the Meta credentials in as environment variables, *not* as data Claude ever
-  sees), lists its tools, and runs a manual Claude tool-use loop: call Claude
-  -> if it wants a tool, run it via the MCP client and feed the result back ->
+  decrypts the token, builds the local MCP server in-process (passing the
+  Meta credentials in as a plain object, *not* as data Claude ever sees),
+  lists its tools, and runs a manual Claude tool-use loop: call Claude -> if
+  it wants a tool, run it via the MCP client and feed the result back ->
   repeat until Claude has a final answer.
 - **`mcp-server/`** - a local MCP server (`@modelcontextprotocol/sdk`) that
   wraps the Meta Marketing (Graph) API. Tools: `get_ad_account`,
@@ -38,8 +38,12 @@ decrypted only when a request needs it.
   impressions, clicks, CTR, CPC, CPM, reach, conversions, ROAS over a date
   range or preset), and `create_campaign` (always created PAUSED unless the
   chat explicitly confirms ACTIVE - requires the `ads_management`
-  permission). It talks to `graph.facebook.com` directly using the
-  access token it was spawned with.
+  permission). It talks to `graph.facebook.com` directly using the access
+  token it was built with. `createMetaAdsMcpServer` (its exported factory)
+  is connected to an MCP client via the SDK's in-memory transport
+  (`lib/mcp-client.ts`) - both ends run as plain JS objects in this same
+  Node process, never a spawned child process, so it works the same way on
+  Vercel's serverless runtime as it does locally.
 
 ## Setup
 

@@ -1,12 +1,8 @@
 import "server-only";
-import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type Anthropic from "@anthropic-ai/sdk";
-
-const PROJECT_ROOT = process.cwd();
-const TSX_CLI = path.join(PROJECT_ROOT, "node_modules", "tsx", "dist", "cli.mjs");
-const MCP_SERVER_ENTRY = path.join(PROJECT_ROOT, "mcp-server", "index.ts");
+import { createMetaAdsMcpServer } from "@/mcp-server/index";
 
 export interface MetaAdsMcpSession {
   client: Client;
@@ -17,10 +13,14 @@ export interface MetaAdsMcpSession {
 }
 
 /**
- * Spawns the local Meta Ads MCP server as a short-lived child process (one per
- * chat request), connects an MCP client to it over stdio, and lists its tools.
- * The Meta access token / ad account id are passed as env vars to the child
- * process only - they are never sent to Claude or persisted anywhere.
+ * Builds the local Meta Ads MCP server in-process (one per chat request) and
+ * connects an MCP client to it over the SDK's in-memory transport, then
+ * lists its tools. Nothing here spawns a child process or touches the
+ * filesystem for the server's own code, so this works the same way under
+ * Vercel's serverless runtime as it does locally - there's no separate file
+ * for Next.js's build-time file tracing to miss. The Meta access token / ad
+ * account id are passed as a plain JS object to createMetaAdsMcpServer only -
+ * they are never sent to Claude or persisted anywhere.
  */
 export async function startMetaAdsMcpSession(config: {
   accessToken: string;
@@ -30,31 +30,16 @@ export async function startMetaAdsMcpSession(config: {
   /** The Page's linked Instagram Business Account id, if any - see lib/adAccountAccess.ts's resolvePageInstagramIdentity. */
   instagramActorId?: string | null;
 }): Promise<MetaAdsMcpSession> {
-  const transport = new StdioClientTransport({
-    command: process.execPath, // the current Node.js binary
-    args: [TSX_CLI, MCP_SERVER_ENTRY],
-    env: {
-      ...processEnvWhitelist(),
-      META_ACCESS_TOKEN: config.accessToken,
-      META_AD_ACCOUNT_ID: config.adAccountId,
-      ...(config.pageId ? { META_PAGE_ID: config.pageId } : {}),
-      ...(config.instagramActorId ? { META_INSTAGRAM_ACTOR_ID: config.instagramActorId } : {}),
-    },
-    stderr: "pipe",
+  const server = createMetaAdsMcpServer({
+    accessToken: config.accessToken,
+    adAccountId: config.adAccountId,
+    pageId: config.pageId,
+    instagramActorId: config.instagramActorId,
   });
 
-  // With stderr: "pipe", the SDK captures the child's stderr into an
-  // in-memory stream (transport.stderr) instead of inheriting the parent's -
-  // if nothing reads it, every console.error/log call made inside
-  // mcp-server/ (including Meta's own raw Graph API error logging) is
-  // silently discarded before it ever reaches this server's own console.
-  // Forward it through so a failure in the subprocess is never invisible.
-  transport.stderr?.on("data", (chunk: Buffer) => {
-    process.stderr.write(`[meta-ads-mcp] ${chunk}`);
-  });
-
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "ads-chat-web", version: "0.1.0" });
-  await client.connect(transport);
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
   const { tools } = await client.listTools();
   const anthropicTools: Anthropic.Tool[] = tools.map((tool) => ({
@@ -79,6 +64,7 @@ export async function startMetaAdsMcpSession(config: {
     callTool,
     close: async () => {
       await client.close();
+      await server.close();
     },
   };
 }
@@ -87,19 +73,18 @@ export async function startMetaAdsMcpSession(config: {
 // mcp-server/index.ts's server.registerTool calls - and don't depend on
 // which account's credentials are used to list them. Caching them for the
 // lifetime of this server process lets app/api/chat/route.ts pass Claude a
-// real tool list on every request without spawning the child process per
-// message; see getMetaAdsToolSchemas.
+// real tool list on every request without building a fresh in-process MCP
+// server per message; see getMetaAdsToolSchemas.
 let cachedToolSchemasPromise: Promise<Anthropic.Tool[]> | null = null;
 
 /**
  * Returns the Meta ads MCP server's tool schemas, in the shape the
  * Anthropic Messages API expects, without the caller having to keep a live
- * session open. The very first call (per server process) spawns the child
- * process once to list its tools, then closes it; every call after that is
- * served from the in-memory cache - no further spawning. Actually calling a
- * tool still goes through startMetaAdsMcpSession, spawning a real session
- * with the caller's own account credentials, only when a tool is actually
- * needed.
+ * session open. The very first call (per server process) builds the
+ * in-process server once to list its tools, then closes it; every call
+ * after that is served from the in-memory cache. Actually calling a tool
+ * still goes through startMetaAdsMcpSession, building a real session with
+ * the caller's own account credentials, only when a tool is actually needed.
  */
 export async function getMetaAdsToolSchemas(config: {
   accessToken: string;
@@ -113,21 +98,10 @@ export async function getMetaAdsToolSchemas(config: {
         return tools;
       })
       .catch((error) => {
-        // Don't cache a failure - let the next request try spawning again.
+        // Don't cache a failure - let the next request try again.
         cachedToolSchemasPromise = null;
         throw error;
       });
   }
   return cachedToolSchemasPromise;
-}
-
-/** A minimal, safe environment for the spawned MCP server child process. */
-function processEnvWhitelist(): Record<string, string> {
-  const allowed = ["PATH", "HOME", "NODE_ENV", "META_GRAPH_API_VERSION"];
-  const env: Record<string, string> = {};
-  for (const key of allowed) {
-    const value = process.env[key];
-    if (value !== undefined) env[key] = value;
-  }
-  return env;
 }

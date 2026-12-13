@@ -1,36 +1,33 @@
 import { describe, expect, it } from "vitest";
 import { startMetaAdsMcpSession } from "@/lib/mcp-client";
 
-// Regression test for the Dec 2026 "silent 502" bug: the Meta ads MCP
-// server is spawned as a child process with stderr: "pipe" (see
-// mcp-server/index.ts and lib/mcp-client.ts), which makes the SDK capture
-// the child's stderr into an in-memory stream instead of inheriting the
-// parent's. Every console.error a tool handler or meta-client.ts makes
-// (including Meta's own raw Graph API error logging) was being captured
-// into that stream and never read, so it silently vanished instead of
-// reaching the dev server's console - a confirm-action failure (502)
-// printed nothing anywhere a developer would look. startMetaAdsMcpSession
-// must forward that stream to this process's own stderr.
-//
-// Missing env vars make the spawned server log a known, fixed string to
-// its own stderr and exit immediately (mcp-server/index.ts) - a
-// deterministic, network-free way to produce real child-process stderr
-// output without needing live Meta credentials.
+// Regression test for the "Could not load the Meta ads tool list: MCP error
+// -32000: Connection closed" bug seen only on Vercel: startMetaAdsMcpSession
+// used to spawn the Meta ads MCP server as a child process (`tsx
+// mcp-server/index.ts`) and connect to it over stdio. A runtime-constructed
+// child_process path isn't visible to Next.js's build-time file tracing, so
+// the spawned file wasn't included in the deployed serverless function
+// bundle - the child process failed to start and the stdio pipe closed
+// immediately. It now builds the MCP server (mcp-server/index.ts's
+// createMetaAdsMcpServer) in-process and connects to it over the MCP SDK's
+// in-memory transport instead, so there's no separate file to miss and
+// nothing to spawn. This also means a tool handler's console.error can never
+// be silently swallowed the way the old stdio pipe could drop it if nothing
+// drained it - there's no pipe at all; it's the same process's own stderr.
 describe("startMetaAdsMcpSession", () => {
-  it("forwards the spawned MCP server's stderr to this process's own stderr", async () => {
-    let captured = "";
-    const originalWrite = process.stderr.write.bind(process.stderr);
-    (process.stderr as typeof process.stderr).write = ((chunk: unknown, ...args: unknown[]) => {
-      captured += String(chunk);
-      return (originalWrite as (...a: unknown[]) => boolean)(chunk, ...args);
-    }) as typeof process.stderr.write;
-
+  it("builds and connects to the Meta ads MCP server without spawning a child process", async () => {
+    const session = await startMetaAdsMcpSession({ accessToken: "test-token", adAccountId: "act_123" });
     try {
-      await expect(startMetaAdsMcpSession({ accessToken: "", adAccountId: "" })).rejects.toThrow();
+      expect(session.tools.length).toBeGreaterThan(0);
+      expect(session.tools.map((tool) => tool.name)).toContain("list_campaigns");
     } finally {
-      process.stderr.write = originalWrite;
+      await session.close();
     }
+  });
 
-    expect(captured).toContain("meta-ads-mcp: missing META_ACCESS_TOKEN or META_AD_ACCOUNT_ID");
-  }, 15000);
+  it("rejects when the access token or ad account id is missing", async () => {
+    await expect(startMetaAdsMcpSession({ accessToken: "", adAccountId: "" })).rejects.toThrow(
+      "accessToken and adAccountId are required",
+    );
+  });
 });

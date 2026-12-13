@@ -207,7 +207,7 @@ export async function POST(req: NextRequest) {
 
   // Cheap, tool-free, Claude-free shortcut: if the message itself expresses
   // "build me a new campaign" (English or Spanish), hand it straight back to
-  // the client to open the new-campaign widget - no MCP spawn, no Claude
+  // the client to open the new-campaign widget - no MCP session, no Claude
   // call, no tokens spent. See lib/campaignIntent.ts and AGENTS.md task notes.
   if (matchesNewCampaignIntent(message)) {
     return NextResponse.json({ widget: "new_campaign" });
@@ -230,10 +230,10 @@ export async function POST(req: NextRequest) {
   });
 
   // Tool *schemas* only - served from an in-memory cache after the first
-  // request this server process ever handles, so this never spawns the MCP
-  // child process by itself (see getMetaAdsToolSchemas). The child process
-  // is only actually spawned, lazily, by ensureMcpSession below, the first
-  // time a tool call genuinely needs to run against the live Meta account.
+  // request this server process ever handles, so this never builds a fresh
+  // in-process MCP server by itself (see getMetaAdsToolSchemas). A live
+  // session is only actually built, lazily, by ensureMcpSession below, the
+  // first time a tool call genuinely needs to run against the live Meta account.
   let toolSchemas: Anthropic.Tool[];
   try {
     toolSchemas = await getMetaAdsToolSchemas({
@@ -386,11 +386,12 @@ export async function POST(req: NextRequest) {
           }
 
           try {
-            // The only point in this request that actually spawns the MCP
-            // child process - a read tool (list_campaigns, get_insights,
-            // etc.) genuinely needs a live session. Every other path above
-            // (write tools, the early intent-shortcut return) never reaches
-            // here, so a conversation that doesn't need one never spawns one.
+            // The only point in this request that actually builds the
+            // in-process MCP server - a read tool (list_campaigns,
+            // get_insights, etc.) genuinely needs a live session. Every
+            // other path above (write tools, the early intent-shortcut
+            // return) never reaches here, so a conversation that doesn't
+            // need one never builds one.
             const session = await ensureMcpSession();
             const text = await session.callTool(block.name, input);
             // get_insights in particular can come back with many rows/fields
@@ -461,7 +462,7 @@ export async function POST(req: NextRequest) {
   } finally {
     // Only closes a session that ensureMcpSession actually opened - most
     // requests (performance Q&A answered without a tool, write-tool
-    // proposals, the campaign_form path) never spawn one at all.
+    // proposals, the campaign_form path) never build one at all.
     if (mcpSession) await mcpSession.close();
   }
 }
