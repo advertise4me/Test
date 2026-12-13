@@ -894,6 +894,18 @@ export interface LaunchCampaignBundleResult {
   instagramActorIdRejected?: boolean;
 }
 
+// Retry support (Dec 2026 bug fix, point 3): existingCampaignId/existingAdSetId come from a
+// previous attempt's stored createdIds, which can go stale between attempts - e.g. the user
+// (or something else touching the same test account) deletes the campaign via
+// delete_or_archive_object or in Ads Manager before the launch is retried. Meta refuses to
+// parent a new child object under a DELETED one with the same error a direct fetch of a
+// deleted object gets (error_subcode 1815001, "Requesting for deleted objects is not supported
+// in this endpoint") rather than a plain "not found". Recognize that specific case so the
+// retry can fall back to creating a fresh parent instead of failing forever on a dead id.
+function isDeletedParentError(error: unknown): boolean {
+  return error instanceof MetaApiError && error.errorSubcode === 1815001;
+}
+
 /**
  * Performs the 3 Meta API calls a full campaign needs (campaign -> ad set,
  * using the returned campaign id -> ad, using the returned ad set id +
@@ -910,15 +922,31 @@ export async function launchCampaignBundle(
 ): Promise<LaunchCampaignBundleResult> {
   const errorMessage = (error: unknown) => (error instanceof MetaApiError ? error.message : String(error));
 
+  const createFreshCampaign = () =>
+    createCampaign(config, {
+      name: input.campaign.name,
+      objective: input.campaign.objective,
+      status: "PAUSED",
+      specialAdCategories: input.campaign.specialAdCategories,
+    });
+
+  const createAdSetUnder = (campaignId: string) =>
+    createAdSet(config, {
+      campaignId,
+      name: input.adSet.name,
+      optimizationGoal: input.adSet.optimizationGoal,
+      billingEvent: input.adSet.billingEvent,
+      targeting: input.adSet.targeting,
+      status: "PAUSED",
+      dailyBudget: input.adSet.dailyBudget,
+      lifetimeBudget: input.adSet.lifetimeBudget,
+      endTime: input.adSet.endTime,
+    });
+
   let campaignId = input.existingCampaignId;
   if (!campaignId) {
     try {
-      const result = await createCampaign(config, {
-        name: input.campaign.name,
-        objective: input.campaign.objective,
-        status: "PAUSED",
-        specialAdCategories: input.campaign.specialAdCategories,
-      });
+      const result = await createFreshCampaign();
       campaignId = result.id;
     } catch (error) {
       return { failedStep: "campaign", error: errorMessage(error) };
@@ -928,20 +956,21 @@ export async function launchCampaignBundle(
   let adSetId = input.existingAdSetId;
   if (!adSetId) {
     try {
-      const result = await createAdSet(config, {
-        campaignId,
-        name: input.adSet.name,
-        optimizationGoal: input.adSet.optimizationGoal,
-        billingEvent: input.adSet.billingEvent,
-        targeting: input.adSet.targeting,
-        status: "PAUSED",
-        dailyBudget: input.adSet.dailyBudget,
-        lifetimeBudget: input.adSet.lifetimeBudget,
-        endTime: input.adSet.endTime,
-      });
+      const result = await createAdSetUnder(campaignId);
       adSetId = result.id;
     } catch (error) {
-      return { campaignId, failedStep: "ad_set", error: errorMessage(error) };
+      if (input.existingCampaignId && isDeletedParentError(error)) {
+        try {
+          const freshCampaign = await createFreshCampaign();
+          campaignId = freshCampaign.id;
+          const result = await createAdSetUnder(campaignId);
+          adSetId = result.id;
+        } catch (retryError) {
+          return { campaignId, failedStep: "ad_set", error: errorMessage(retryError) };
+        }
+      } else {
+        return { campaignId, failedStep: "ad_set", error: errorMessage(error) };
+      }
     }
   }
 
@@ -975,15 +1004,33 @@ export async function launchCampaignBundle(
     }
   }
 
-  try {
-    const result = await createAd(config, {
+  const createAdUnder = (adSetId: string) =>
+    createAd(config, {
       adSetId,
       name: input.ad.name,
       creativeId,
       status: "PAUSED",
     });
+
+  try {
+    const result = await createAdUnder(adSetId);
     return { campaignId, adSetId, creativeId, adId: result.id, instagramActorIdRejected };
   } catch (error) {
+    // Same stale-parent fallback as the ad-set step above, one level down: adSetId here is
+    // only `input.existingAdSetId` unchanged if the campaign-deleted fallback above didn't
+    // already replace it with a fresh ad set - if it's still the original stored id and Meta
+    // says it's gone, recreate the ad set (under whatever campaignId is now current) and
+    // retry the ad under that instead of failing forever on a dead id.
+    if (input.existingAdSetId && adSetId === input.existingAdSetId && isDeletedParentError(error)) {
+      try {
+        const freshAdSet = await createAdSetUnder(campaignId);
+        adSetId = freshAdSet.id;
+        const result = await createAdUnder(adSetId);
+        return { campaignId, adSetId, creativeId, adId: result.id, instagramActorIdRejected };
+      } catch (retryError) {
+        return { campaignId, adSetId, creativeId, failedStep: "ad", error: errorMessage(retryError), instagramActorIdRejected };
+      }
+    }
     return { campaignId, adSetId, creativeId, failedStep: "ad", error: errorMessage(error), instagramActorIdRejected };
   }
 }

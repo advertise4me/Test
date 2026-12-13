@@ -228,6 +228,126 @@ describe("launchCampaignBundle", () => {
     expect(fetchMock.mock.calls.some(([url]) => (url as string).includes("/campaigns"))).toBe(false);
   });
 
+  // Dec 2026 bug fix, point 3: a retry's stored existingCampaignId can have been deleted
+  // since the failed attempt (e.g. via delete_or_archive_object, or manually in Ads Manager -
+  // this test account has had many test campaigns created and deleted). Meta refuses to
+  // parent a new ad set under it with error_subcode 1815001 ("Requesting for deleted objects
+  // is not supported in this endpoint"). The retry must treat that as "this campaign no
+  // longer exists" and create a fresh one rather than failing forever on the dead id.
+  it("falls back to a fresh campaign when the stored existingCampaignId was deleted since the last attempt", async () => {
+    let campaignCalls = 0;
+    let adsetCalls = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/campaigns")) {
+        campaignCalls += 1;
+        return jsonResponse({ id: "campaign_fresh" });
+      }
+      if (url.includes("/adsets")) {
+        adsetCalls += 1;
+        if (adsetCalls === 1) {
+          return jsonResponse(
+            {
+              error: {
+                message: "Requesting for deleted objects is not supported in this endpoint.",
+                code: 100,
+                error_subcode: 1815001,
+                type: "OAuthException",
+              },
+            },
+            false,
+          );
+        }
+        return jsonResponse({ id: "adset_fresh" });
+      }
+      if (url.includes("/adcreatives")) return jsonResponse({ id: "creative_1" });
+      if (url.includes("/ads")) return jsonResponse({ id: "ad_1" });
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    const result = await launchCampaignBundle(config, baseInput({ existingCampaignId: "campaign_deleted" }));
+
+    expect(result).toEqual({
+      campaignId: "campaign_fresh",
+      adSetId: "adset_fresh",
+      creativeId: "creative_1",
+      adId: "ad_1",
+    });
+    expect(campaignCalls).toBe(1);
+    expect(adsetCalls).toBe(2);
+
+    const secondAdSetCall = fetchMock.mock.calls.filter(([url]) => (url as string).includes("/adsets"))[1];
+    expect(secondAdSetCall?.[1]?.body).toContain("campaign_id=campaign_fresh");
+  });
+
+  it("surfaces the real error, and does not fall back, when ad-set creation under an existing campaign fails for an unrelated reason", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/adsets")) {
+        return jsonResponse(
+          { error: { message: "Ad set budget is below the minimum for this optimization goal.", code: 100 } },
+          false,
+        );
+      }
+      throw new Error(`Unexpected URL in test: ${url}`);
+    });
+
+    const result = await launchCampaignBundle(config, baseInput({ existingCampaignId: "campaign_1" }));
+
+    expect(result.campaignId).toBe("campaign_1");
+    expect(result.failedStep).toBe("ad_set");
+    expect(result.error).toBe("Ad set budget is below the minimum for this optimization goal.");
+    expect(fetchMock.mock.calls.some(([url]) => (url as string).includes("/campaigns"))).toBe(false);
+  });
+
+  // Same fallback, one level down: existingAdSetId deleted since the last attempt. The ad
+  // step must recreate the ad set (under the still-valid campaign) and retry, not fail.
+  it("falls back to a fresh ad set when the stored existingAdSetId was deleted since the last attempt", async () => {
+    let adsetCalls = 0;
+    let adCalls = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/adsets")) {
+        adsetCalls += 1;
+        return jsonResponse({ id: "adset_fresh" });
+      }
+      if (url.includes("/adcreatives")) return jsonResponse({ id: "creative_1" });
+      if (url.includes("/ads")) {
+        adCalls += 1;
+        if (adCalls === 1) {
+          return jsonResponse(
+            {
+              error: {
+                message: "Requesting for deleted objects is not supported in this endpoint.",
+                code: 100,
+                error_subcode: 1815001,
+                type: "OAuthException",
+              },
+            },
+            false,
+          );
+        }
+        return jsonResponse({ id: "ad_1" });
+      }
+      throw new Error(`Unexpected URL in test (should not recreate the campaign): ${url}`);
+    });
+
+    const result = await launchCampaignBundle(
+      config,
+      baseInput({ existingCampaignId: "campaign_1", existingAdSetId: "adset_deleted" }),
+    );
+
+    expect(result).toEqual({
+      campaignId: "campaign_1",
+      adSetId: "adset_fresh",
+      creativeId: "creative_1",
+      adId: "ad_1",
+    });
+    expect(adsetCalls).toBe(1);
+    expect(adCalls).toBe(2);
+    expect(fetchMock.mock.calls.some(([url]) => (url as string).includes("/campaigns"))).toBe(false);
+
+    const adSetCall = fetchMock.mock.calls.find(([url]) => (url as string).includes("/adsets"));
+    expect(adSetCall?.[1]?.body).toContain("campaign_id=campaign_1");
+  });
+
   it("reports a plain failure with no campaign id when the very first step fails", async () => {
     fetchMock.mockImplementation(async () =>
       jsonResponse({ error: { message: "Invalid OAuth access token.", code: 190 } }, false),
