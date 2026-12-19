@@ -155,11 +155,22 @@ export interface GraphListResult<T> {
   paging?: { cursors?: { before?: string; after?: string }; next?: string };
 }
 
+// Meta's list edges (campaigns/adsets/ads) return DELETED objects right alongside live ones
+// unless effective_status is explicitly filtered - and a DELETED object then can't be queried
+// for insights or other sub-connections (error_subcode 1815001, "Requesting for deleted objects
+// is not supported in this endpoint"). ARCHIVED objects are deliberately left in: archiving
+// (unlike deleting) is meant to keep an object's reporting history available.
+function excludeDeleted<T extends { effective_status?: unknown }>(
+  result: GraphListResult<T>,
+): GraphListResult<T> {
+  return { ...result, data: result.data.filter((item) => item.effective_status !== "DELETED") };
+}
+
 export async function listCampaigns(
   config: MetaClientConfig,
   opts: ListOptions & { statusFilter?: string[] } = {},
 ) {
-  return graphGet<GraphListResult<Record<string, unknown>>>(
+  const result = await graphGet<GraphListResult<Record<string, unknown>>>(
     `/${config.adAccountId}/campaigns`,
     config.accessToken,
     {
@@ -169,6 +180,9 @@ export async function listCampaigns(
       effective_status: opts.statusFilter ? JSON.stringify(opts.statusFilter) : undefined,
     },
   );
+  // Only apply the default DELETED exclusion when the caller didn't ask for specific
+  // statuses themselves - an explicit statusFilter (e.g. ["DELETED"]) is respected as-is.
+  return opts.statusFilter ? result : excludeDeleted(result);
 }
 
 export async function listAdSets(
@@ -176,11 +190,12 @@ export async function listAdSets(
   opts: ListOptions & { campaignId?: string } = {},
 ) {
   const node = opts.campaignId ?? config.adAccountId;
-  return graphGet<GraphListResult<Record<string, unknown>>>(
+  const result = await graphGet<GraphListResult<Record<string, unknown>>>(
     `/${node}/adsets`,
     config.accessToken,
     { fields: ADSET_FIELDS, limit: opts.limit ?? 50, after: opts.after },
   );
+  return excludeDeleted(result);
 }
 
 export async function listAds(
@@ -188,11 +203,12 @@ export async function listAds(
   opts: ListOptions & { adSetId?: string; campaignId?: string } = {},
 ) {
   const node = opts.adSetId ?? opts.campaignId ?? config.adAccountId;
-  return graphGet<GraphListResult<Record<string, unknown>>>(
+  const result = await graphGet<GraphListResult<Record<string, unknown>>>(
     `/${node}/ads`,
     config.accessToken,
     { fields: AD_FIELDS, limit: opts.limit ?? 50, after: opts.after },
   );
+  return excludeDeleted(result);
 }
 
 export type InsightsLevel = "account" | "campaign" | "adset" | "ad";
