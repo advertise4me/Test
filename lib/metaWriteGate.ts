@@ -13,6 +13,7 @@ import {
   type DeletableObjectType,
   type DeleteCardFields,
 } from "@/lib/deleteCardFields";
+import { deriveActivateCampaignCardFields, type ActivateCampaignCardFields } from "@/lib/activateCampaignCardFields";
 
 // Everything about *which* Meta tools can spend real money and *how* a
 // proposed call is summarized / locked down before it ever reaches the
@@ -21,7 +22,7 @@ import {
 // (to re-apply the same invariants, hardcoded, right before the API call -
 // see enforceExecutionInvariants).
 
-/** The 10 tools in mcp-server/index.ts that create, edit, or remove something on Meta. Everything else (get_ad_account, list_campaigns, list_ad_sets, list_ads, get_insights) is read-only and executes immediately, unchanged. */
+/** The 11 tools in mcp-server/index.ts that create, edit, remove, or activate something on Meta. Everything else (get_ad_account, list_campaigns, list_ad_sets, list_ads, get_insights) is read-only and executes immediately, unchanged. */
 export const WRITE_TOOL_NAMES = new Set([
   "create_campaign",
   "create_ad_set",
@@ -33,6 +34,7 @@ export const WRITE_TOOL_NAMES = new Set([
   "update_ad_status",
   "migrate_campaign_budget_to_ad_sets",
   "delete_or_archive_object",
+  "activate_campaign",
 ]);
 
 export function isWriteTool(name: string): boolean {
@@ -78,6 +80,8 @@ export type PrepareWriteActionResult =
       imageHash?: string;
       /** Only set for launch_campaign - the richer, 3-object card fields. See components/ConfirmActionCard.tsx. */
       launchBundle?: LaunchCardFields;
+      /** Only set for activate_campaign. See components/ConfirmActionCard.tsx. */
+      activateBundle?: ActivateCampaignCardFields;
     }
   | { ok: false; reason: string };
 
@@ -406,10 +410,74 @@ function prepareDeleteOrArchive(input: Input): PrepareWriteActionResult {
   };
 }
 
+/**
+ * activate_campaign's preparation: builds the card fields directly from the
+ * campaign name and budget the model looked up (list_campaigns, and
+ * list_ad_sets if the budget lives there instead - see
+ * lib/activateCampaignCardFields.ts) - never invented, never independently
+ * restated. This is the composite "turn a currently-paused campaign fully
+ * on" action (mcp-server/meta-client.ts's activateCampaignBundle): the
+ * campaign, then every ad set under it, then every ad under those ad sets -
+ * the same 3-toggle flip chat used to tell users to do by hand in Meta Ads
+ * Manager.
+ */
+function prepareActivateCampaign(input: Input): PrepareWriteActionResult {
+  const campaignId = input.campaign_id;
+  const campaignName = input.campaign_name;
+  const budgetType = input.budget_type;
+  const budgetAmount = input.budget_amount;
+
+  if (
+    typeof campaignId !== "string" ||
+    !campaignId.trim() ||
+    typeof campaignName !== "string" ||
+    !campaignName.trim() ||
+    (budgetType !== "daily" && budgetType !== "lifetime") ||
+    typeof budgetAmount !== "number" ||
+    !Number.isFinite(budgetAmount) ||
+    budgetAmount <= 0
+  ) {
+    return {
+      ok: false,
+      reason:
+        "activate_campaign is missing required fields - look up the campaign's real name with list_campaigns " +
+        "first, and its budget (from list_campaigns if the campaign has its own, otherwise from its ad set via " +
+        "list_ad_sets), then pass campaign_id, campaign_name, budget_type, and budget_amount. Never invent any " +
+        "of these.",
+    };
+  }
+
+  const cardFields = deriveActivateCampaignCardFields({ campaignName, budgetType, budgetAmount });
+  const summary =
+    `Turn campaign "${cardFields.campaignName}" fully on (the campaign, its ad set(s), and its ad(s)) - this ` +
+    `will start spending ${cardFields.budgetLabel} on your Meta ad account immediately.`;
+
+  return {
+    ok: true,
+    sanitizedInput: {
+      campaign_id: campaignId,
+      campaign_name: campaignName,
+      budget_type: budgetType,
+      budget_amount: budgetAmount,
+    },
+    summary,
+    spendAffecting: true,
+    spendDetails: {
+      objectName: cardFields.campaignName,
+      budget: cardFields.budgetLabel,
+      dateRange: "Starts immediately - runs until you pause it",
+    },
+    activateBundle: cardFields,
+  };
+}
+
 export function prepareWriteAction(tool: string, input: Input, currency?: string): PrepareWriteActionResult {
   switch (tool) {
     case "launch_campaign":
       return prepareLaunchCampaign(input);
+
+    case "activate_campaign":
+      return prepareActivateCampaign(input);
 
     case "migrate_campaign_budget_to_ad_sets":
       return prepareMigrateCampaignBudget(input);
@@ -507,13 +575,13 @@ export function prepareWriteAction(tool: string, input: Input, currency?: string
         return {
           ok: false,
           reason: requestedActive
-            ? "Resuming (setting status to ACTIVE) isn't supported through this confirmation flow for safety - only pausing and budget changes can be confirmed here. Tell the user this needs to be done directly in Meta Ads Manager for now."
+            ? `Setting a single ${label}'s status to ACTIVE isn't supported through this tool - if the user wants to turn a whole paused campaign on (go live), use activate_campaign instead, which turns on the campaign, its ad set(s), and its ad(s) together.`
             : "There's nothing left to confirm for this update.",
         };
       }
 
       const note = requestedActive
-        ? " (note: the requested change to ACTIVE was dropped - resuming isn't supported through this confirmation flow)"
+        ? ` (note: the requested change to ACTIVE was dropped - use activate_campaign instead to turn a whole campaign on)`
         : "";
       const summary = `Update ${label} ${String(input[idField])}: ${parts.join(", ")}${note}`;
 
@@ -542,8 +610,9 @@ export function prepareWriteAction(tool: string, input: Input, currency?: string
         return {
           ok: false,
           reason:
-            "Resuming an ad (setting status to ACTIVE) isn't supported through this confirmation flow for safety - " +
-            "only pausing is supported here. Tell the user this needs to be done directly in Meta Ads Manager for now.",
+            "Resuming a single ad through this tool isn't supported - only pausing is. If the user wants to turn " +
+            "a whole paused campaign on (go live), use activate_campaign instead, which turns on the campaign, " +
+            "its ad set(s), and its ad(s) together.",
         };
       }
       return {

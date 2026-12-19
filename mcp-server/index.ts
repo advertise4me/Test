@@ -16,6 +16,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
   MetaApiError,
+  activateCampaignBundle,
   createAd,
   createAdCreative,
   createAdSet,
@@ -849,6 +850,52 @@ export function createMetaAdsMcpServer(params: CreateMetaAdsMcpServerConfig): Mc
       }
       try {
         return toolResult(await deleteOrArchiveVerifiedObject(config, object_id, object_name, meta_status));
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  );
+
+  const BUDGET_TYPES = ["daily", "lifetime"] as const;
+
+  server.registerTool(
+    "activate_campaign",
+    {
+      title: "Turn an already-built, currently-paused campaign fully on",
+      description:
+        "Turns an existing campaign on: the campaign itself, every ad set under it, and every ad under those ad " +
+        "sets - all three levels, since Meta only actually delivers an ad once all three are ACTIVE. This is " +
+        "exactly the 3-toggle flip that used to require going into Meta Ads Manager by hand - do that here " +
+        "instead whenever the user wants to turn on, go live with, or activate a campaign that's already sitting " +
+        "paused. Starts real ad spend immediately, so this always goes through the same confirm-before-execute " +
+        "flow as every other write action here - it never runs right away. First call list_campaigns to confirm " +
+        "the campaign is currently paused and get its real name and budget, if set there; if the campaign itself " +
+        "has no budget (the usual case for a campaign built through this app - its budget lives on the ad set " +
+        "instead), call list_ad_sets for that campaign and use its ad set's budget. Already-ACTIVE levels (e.g. " +
+        "retrying after a previous attempt partly succeeded) are left exactly as they are, never re-sent or " +
+        "treated as an error.",
+      inputSchema: {
+        campaign_id: z.string().min(1).describe("The campaign to turn on."),
+        campaign_name: z.string().min(1).describe("Its real name, from list_campaigns - never invented."),
+        budget_type: z
+          .enum(BUDGET_TYPES)
+          .describe("Whether the budget below is a daily_budget or a lifetime_budget."),
+        budget_amount: z
+          .number()
+          .int()
+          .positive()
+          .describe(
+            "The real current daily_budget or lifetime_budget, in the ad account's currency minor unit - from " +
+              "list_campaigns if the campaign has its own budget, otherwise from its ad set via list_ad_sets.",
+          ),
+        // Internal retry marker, set only by app/api/meta/confirm-action/route.ts when creating a
+        // retry after a partial failure - never set by the model.
+        retry_of_activation_failure: z.boolean().optional().describe("Internal retry use only - do not set this."),
+      },
+    },
+    async ({ campaign_id }) => {
+      try {
+        return toolResult(await activateCampaignBundle(config, campaign_id));
       } catch (error) {
         return toolError(error);
       }

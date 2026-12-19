@@ -4,6 +4,7 @@ import type { SpendDetails } from "@/lib/metaWriteGate";
 import type { LaunchCardFields } from "@/lib/launchCardFields";
 import type { BudgetMigrationCardFields } from "@/lib/budgetMigration";
 import type { DeleteCardFields } from "@/lib/deleteCardFields";
+import type { ActivateCampaignCardFields } from "@/lib/activateCampaignCardFields";
 
 // Server-side store for Meta write-tool calls that are awaiting explicit UI
 // confirmation (see app/api/chat/route.ts, which creates these instead of
@@ -36,6 +37,8 @@ export interface PendingAction {
   migrationBundle?: BudgetMigrationCardFields;
   /** Only set for delete_or_archive_object. See components/ConfirmActionCard.tsx. */
   deleteBundle?: DeleteCardFields;
+  /** Only set for activate_campaign. See components/ConfirmActionCard.tsx. */
+  activateBundle?: ActivateCampaignCardFields;
 }
 
 const TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -61,6 +64,7 @@ export function createPendingAction(
   launchBundle?: LaunchCardFields,
   migrationBundle?: BudgetMigrationCardFields,
   deleteBundle?: DeleteCardFields,
+  activateBundle?: ActivateCampaignCardFields,
 ): PendingAction {
   sweepExpired();
   const action: PendingAction = {
@@ -76,6 +80,7 @@ export function createPendingAction(
     launchBundle,
     migrationBundle,
     deleteBundle,
+    activateBundle,
   };
   store.set(action.id, action);
   return action;

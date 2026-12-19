@@ -1,4 +1,4 @@
-import type { LaunchStep } from "@/mcp-server/meta-client";
+import type { ActivateStep, LaunchStep } from "@/mcp-server/meta-client";
 
 // Plain-language translations of a launch_campaign-shaped partial/full
 // failure - the single place both the chat-based confirmation flow
@@ -84,6 +84,37 @@ export function buildActivationFailureMessage(failedStep: ActivationStep, error?
         `The campaign and ad set were turned on, but turning on the ad itself failed - ${reason}. ` +
         "Nothing is spending yet - the ad is still paused, so no delivery happens. You can retry turning it on, " +
         "or leave it paused."
+      );
+  }
+}
+
+/**
+ * The later, separate "turn an already-built campaign on" tool
+ * (activate_campaign - mcp-server/meta-client.ts's activateCampaignBundle),
+ * used any time after creation, not just right after it. Unlike the
+ * single-ad-set/single-ad activation above, a real campaign can have
+ * several ad sets and ads under it, so a failure here names the level
+ * (campaign/ad set/ad) rather than one specific object - the card itself
+ * points at the retry button for the specific failed object.
+ */
+export function buildCampaignActivationFailureMessage(
+  failedStep: ActivateStep,
+  error?: string,
+  retryHint: string = "You can retry turning it on, or leave it paused.",
+): string {
+  const reason = error || "something went wrong on Meta's side";
+  switch (failedStep) {
+    case "campaign":
+      return `Turning the campaign on failed - ${reason}. Nothing is spending yet (it's still paused). ${retryHint}`;
+    case "ad_set":
+      return (
+        `The campaign was turned on, but one of its ad sets couldn't be - ${reason}. Nothing is spending yet, ` +
+        `since every part needs to be on for ads to actually run. ${retryHint}`
+      );
+    case "ad":
+      return (
+        `The campaign and its ad set(s) were turned on, but one of its ads couldn't be - ${reason}. Nothing is ` +
+        `spending yet. ${retryHint}`
       );
   }
 }

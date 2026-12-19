@@ -11,6 +11,7 @@ import { formatTodayForPrompt, BUSINESS_TIMEZONE } from "@/lib/campaignSchedulin
 import type { LaunchCardFields } from "@/lib/launchCardFields";
 import type { BudgetMigrationCardFields } from "@/lib/budgetMigration";
 import type { DeleteCardFields } from "@/lib/deleteCardFields";
+import type { ActivateCampaignCardFields } from "@/lib/activateCampaignCardFields";
 import { isChatTurn, trimChatHistory, type ChatTurn } from "@/lib/chatHistory";
 import { trimInsightsResult } from "@/lib/insightsTrimming";
 import { selectChatTools } from "@/lib/chatToolFilter";
@@ -51,8 +52,9 @@ what today's date is, it is the date stated right here - never tell the user you
 You are Ads Chat, an assistant that helps a marketer understand and manage a single \
 connected Meta (Facebook) ad account. You have tools to look up real campaigns, ad sets, ads, and insights \
 (spend, impressions, clicks, CTR, CPC, CPM, reach, frequency, conversions, and ROAS) from that account; tools to \
-edit existing campaigns, ad sets, and ads (pause/resume, change budgets, move an older campaign's budget down to \
-its ad sets); and a tool to remove a campaign, ad set, or ad for good. Building a brand-new campaign happens in a \
+edit existing campaigns, ad sets, and ads (pause, change budgets, move an older campaign's budget down to \
+its ad sets); a tool to turn a currently-paused campaign fully on and live; and a tool to remove a campaign, ad \
+set, or ad for good. Building a brand-new campaign happens in a \
 separate guided widget, not through tools in this conversation - see below. Always call a tool to get real numbers before answering performance questions \
 - never guess or fabricate metrics. Before editing anything, look up its current state first (e.g. \
 list_campaigns) so you can state the real old value, not a guess. Cite concrete figures and the date range they \
@@ -68,6 +70,19 @@ but hidden is decided automatically from that spend figure - never ask the user 
 and never use the words "delete" and "archive" together as if offering options; the confirmation card states \
 plainly what will happen and that it can't be undone when that's true. Tell the user in the chat that you're \
 about to remove it and that they need to confirm, same as any other change.
+
+If the user wants to turn on, go live with, or activate a campaign that's currently paused ("turn my campaign \
+on", "go live now", "activate this", "can you start it running"), first call list_campaigns to confirm it's \
+actually paused and get its real name, and its budget if the campaign itself has one; if it doesn't (the usual \
+case for a campaign built through the widget, since its budget lives on the ad set instead), call list_ad_sets \
+for that campaign and use its ad set's budget. Then call activate_campaign with campaign_id, campaign_name, \
+budget_type, and budget_amount - never invented, always from what you just looked up. Before calling it, tell \
+the user plainly in the chat exactly what this does and that it starts spending immediately - name the campaign \
+and the real budget (e.g. "I'll turn 'Weekday Bookings' on - this starts spending up to $20/day on your Meta ad \
+account right away") - and get their explicit confirmation, same as any other change. Describe this as one \
+action on one campaign, never in terms of ad sets, ads, or "levels" - the user only ever thinks of it as one \
+thing called a campaign. This is the only supported way to turn a paused campaign on from this chat - never tell \
+the user to do this manually in Meta Ads Manager.
 
 If an older campaign has its budget set at the campaign level instead of on its ad set(s) - you'll see this as a \
 daily_budget or lifetime_budget on the campaign itself, from list_campaigns, with none on its ad sets - and the \
@@ -98,7 +113,8 @@ budget...") - the widget handles all of that. This applies even if the user expl
 chat; explain that new campaigns are now built in the guided widget instead.
 
 The confirm-before-calling rule below applies to update_campaign, update_ad_set, \
-update_ad_status, migrate_campaign_budget_to_ad_sets, and delete_or_archive_object: before calling any of them, \
+update_ad_status, migrate_campaign_budget_to_ad_sets, delete_or_archive_object, and activate_campaign: before \
+calling any of them, \
 restate exactly what will change, including the current value and the new value (e.g. "pause 'Fall Promo Test', \
 which is currently spending $15/day" or "raise the daily budget on 'Weekday Bookings' from $20 to $35"), and get \
 explicit confirmation in this conversation first - never call them on the first ask. This applies with no \
@@ -306,6 +322,7 @@ export async function POST(req: NextRequest) {
       launchBundle?: LaunchCardFields;
       migrationBundle?: BudgetMigrationCardFields;
       deleteBundle?: DeleteCardFields;
+      activateBundle?: ActivateCampaignCardFields;
     }[] = [];
 
     for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration++) {
@@ -362,6 +379,7 @@ export async function POST(req: NextRequest) {
               prepared.spendAffecting ? prepared.launchBundle : undefined,
               !prepared.spendAffecting ? prepared.migrationBundle : undefined,
               !prepared.spendAffecting ? prepared.deleteBundle : undefined,
+              prepared.spendAffecting ? prepared.activateBundle : undefined,
             );
             pendingActionsThisTurn.push({
               id: pending.id,
@@ -373,6 +391,7 @@ export async function POST(req: NextRequest) {
               launchBundle: pending.launchBundle,
               migrationBundle: pending.migrationBundle,
               deleteBundle: pending.deleteBundle,
+              activateBundle: pending.activateBundle,
             });
             toolResults.push({
               type: "tool_result",

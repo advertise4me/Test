@@ -13,8 +13,8 @@ import {
 import { WRITE_TOOL_NAMES, enforceExecutionInvariants, type SpendDetails } from "@/lib/metaWriteGate";
 import { checkPageAssignment } from "@/lib/pageAssignmentGate";
 import { getCurrentTermsVersion } from "@/lib/legal";
-import { buildFullFailureMessage, buildPartialFailureMessage } from "@/lib/launchFailureMessages";
-import type { LaunchCampaignBundleResult } from "@/mcp-server/meta-client";
+import { buildCampaignActivationFailureMessage, buildFullFailureMessage, buildPartialFailureMessage } from "@/lib/launchFailureMessages";
+import type { ActivateCampaignBundleResult, LaunchCampaignBundleResult } from "@/mcp-server/meta-client";
 
 // The only place in this app that is allowed to actually call a Meta write
 // tool. app/api/chat/route.ts never calls one directly - it only ever
@@ -110,19 +110,29 @@ export async function POST(req: NextRequest) {
     // after, including if it belongs to someone else or is already gone -
     // a cancel never calls Meta either way).
     const cancelled = getPendingAction(id);
-    const hadPartialProgress =
+    const hadPartialLaunchProgress =
       cancelled?.tool === "launch_campaign" &&
       Boolean(
         cancelled.input.existing_campaign_id || cancelled.input.existing_ad_set_id || cancelled.input.existing_creative_id,
       );
+    // An activate_campaign retry (created by handleActivateCampaignResult below, after a
+    // partial failure) can already have real objects flipped to ACTIVE on Meta - unlike a
+    // launch_campaign retry, that can mean something IS already spending (e.g. one ad set +
+    // its ad both already turned on while a sibling ad set lagged), so this gets its own,
+    // more careful wording rather than launch's "not spending" claim.
+    const hadPartialActivationProgress =
+      cancelled?.tool === "activate_campaign" && Boolean(cancelled.input.retry_of_activation_failure);
     discardPendingAction(id);
     return NextResponse.json({
       status: "cancelled",
-      ...(hadPartialProgress
+      ...(hadPartialLaunchProgress
         ? {
             detail:
               "Stopped here - whatever was already created stays as it is (paused, not spending). Nothing further was created.",
           }
+        : {}),
+      ...(hadPartialActivationProgress
+        ? { detail: "Stopped here - whatever was already turned on stays on. Nothing further was changed." }
         : {}),
     });
   }
@@ -200,6 +210,10 @@ export async function POST(req: NextRequest) {
 
     if (action.tool === "launch_campaign") {
       return await handleLaunchCampaignResult(userId, action, enforcedInput, text);
+    }
+
+    if (action.tool === "activate_campaign") {
+      return await handleActivateCampaignResult(userId, action, enforcedInput, text);
     }
 
     if (text.startsWith("Error:")) {
@@ -306,6 +320,74 @@ async function handleLaunchCampaignResult(
       result.failedStep,
       result.error,
       "You can retry that step below, or tell me what to change.",
+    ),
+    retryActionId: retry.id,
+  });
+}
+
+/**
+ * Interprets activate_campaign's structured result (see
+ * mcp-server/meta-client.ts's activateCampaignBundle) the same way
+ * handleLaunchCampaignResult above interprets launch_campaign's: full
+ * success, or a partial failure that creates a fresh pending action so the
+ * UI can offer a retry. Unlike launch_campaign's retry, this one needs no
+ * resume parameters at all - activateCampaignBundle re-checks every
+ * object's real current status on every call, so retrying is just the same
+ * campaign_id again; retry_of_activation_failure only marks the retry for
+ * the cancel-message branch above, it changes no actual behavior.
+ */
+async function handleActivateCampaignResult(
+  userId: string,
+  action: { tool: string; summary: string; spendAffecting: boolean; spendDetails?: SpendDetails },
+  enforcedInput: Record<string, unknown>,
+  resultText: string,
+): Promise<NextResponse> {
+  let result: ActivateCampaignBundleResult | null = null;
+  try {
+    result = JSON.parse(resultText) as ActivateCampaignBundleResult;
+  } catch {
+    // Not JSON - fall through to the generic failure below.
+  }
+
+  if (!result || typeof result !== "object") {
+    console.error("confirm-action: activate_campaign returned non-JSON result", { userId, resultText });
+    await logWriteAction(userId, action.tool, action.summary, enforcedInput, "error", resultText);
+    return NextResponse.json(
+      { error: "Something went wrong turning the campaign on. Try again, or check on it in the chat." },
+      { status: 502 },
+    );
+  }
+
+  const campaignName = typeof enforcedInput.campaign_name === "string" ? enforcedInput.campaign_name : "Your campaign";
+
+  if (!result.failedStep) {
+    await logWriteAction(userId, action.tool, action.summary, enforcedInput, "success", resultText);
+    if (action.spendAffecting) {
+      await logSpendApproval(userId, action.tool, enforcedInput, JSON.stringify({ id: result.campaignId }), action.spendDetails);
+    }
+    const budgetPhrase = action.spendDetails?.budget ?? "its budget";
+    return NextResponse.json({
+      status: "confirmed",
+      detail: `Your campaign "${campaignName}" is now live - spending started at up to ${budgetPhrase}.`,
+    });
+  }
+
+  console.error("confirm-action: activate_campaign failed", { userId, failedStep: result.failedStep, error: result.error });
+  await logWriteAction(userId, action.tool, action.summary, enforcedInput, "error", JSON.stringify(result));
+
+  const retryInput: Record<string, unknown> = { ...enforcedInput, retry_of_activation_failure: true };
+  const retry = createPendingAction(userId, "activate_campaign", retryInput, action.summary, action.spendAffecting, action.spendDetails);
+  // The action that just partially failed is already gone (consumePendingAction, above, in
+  // the caller) - but if anything else was separately awaiting confirmation for this user,
+  // this retry is now the only current one.
+  supersedePendingActionsForUser(userId, [retry.id]);
+
+  return NextResponse.json({
+    status: "partial_failure",
+    detail: buildCampaignActivationFailureMessage(
+      result.failedStep,
+      result.error,
+      "You can retry the remaining step(s) below, or leave it paused.",
     ),
     retryActionId: retry.id,
   });

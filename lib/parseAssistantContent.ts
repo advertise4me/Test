@@ -47,6 +47,12 @@ export interface ConfirmActionDeleteBundle {
   action: "delete" | "archive";
 }
 
+/** The activate_campaign card's display fields - see lib/activateCampaignCardFields.ts. */
+export interface ConfirmActionActivateBundle {
+  campaignName: string;
+  budgetLabel: string;
+}
+
 export interface ConfirmAction {
   id: string;
   tool: string;
@@ -61,6 +67,8 @@ export interface ConfirmAction {
   migrationBundle?: ConfirmActionMigrationBundle;
   /** Only set for delete_or_archive_object - shows the delete/archive confirmation card. */
   deleteBundle?: ConfirmActionDeleteBundle;
+  /** Only set for activate_campaign - shows the "turn this campaign on" confirmation card. */
+  activateBundle?: ConfirmActionActivateBundle;
 }
 
 export interface UploadConfirmed {
@@ -140,6 +148,12 @@ function isConfirmActionDeleteBundle(value: unknown): value is ConfirmActionDele
   );
 }
 
+function isConfirmActionActivateBundle(value: unknown): value is ConfirmActionActivateBundle {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return typeof v.campaignName === "string" && typeof v.budgetLabel === "string";
+}
+
 function isConfirmAction(value: unknown): value is ConfirmAction {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
@@ -150,6 +164,7 @@ function isConfirmAction(value: unknown): value is ConfirmAction {
   if (v.launchBundle !== undefined && !isConfirmActionLaunchBundle(v.launchBundle)) return false;
   if (v.migrationBundle !== undefined && !isConfirmActionMigrationBundle(v.migrationBundle)) return false;
   if (v.deleteBundle !== undefined && !isConfirmActionDeleteBundle(v.deleteBundle)) return false;
+  if (v.activateBundle !== undefined && !isConfirmActionActivateBundle(v.activateBundle)) return false;
   return true;
 }
 

@@ -1034,3 +1034,188 @@ export async function launchCampaignBundle(
     return { campaignId, adSetId, creativeId, failedStep: "ad", error: errorMessage(error), instagramActorIdRejected };
   }
 }
+
+// --- activate_campaign: turn an already-built, currently-paused campaign fully on ----
+// The composite "go live later" counterpart to launch_campaign: that tool only ever
+// creates PAUSED objects (see launchCampaignBundle above) and the one-time go-live path
+// (lib/campaignLaunch.ts) only applies right at creation. Once a campaign is sitting
+// paused, there was previously no way to turn it on again from chat - the model would
+// tell the user to flip 3 separate toggles (campaign, ad set, ad - Meta only actually
+// delivers an ad once all three are ACTIVE) by hand in Meta Ads Manager. This is that
+// flip, done here instead.
+
+export type ActivateStep = "campaign" | "ad_set" | "ad";
+
+export interface ActivateCampaignBundleResult {
+  campaignId: string;
+  /** True once the campaign's own status is confirmed ACTIVE - either it already was, or this call just flipped it. */
+  campaignActivated: boolean;
+  /** Every non-deleted ad set id under this campaign, looked up fresh on this call. */
+  adSetIds: string[];
+  /** Which of adSetIds are now ACTIVE - including any that were already ACTIVE coming in. */
+  activatedAdSetIds: string[];
+  /** Every non-deleted ad id under this campaign, looked up fresh on this call. */
+  adIds: string[];
+  /** Which of adIds are now ACTIVE - including any that were already ACTIVE coming in. */
+  activatedAdIds: string[];
+  /** Set only when something failed - the level it failed at. Absent means full success (campaign + every ad set + every ad all ACTIVE). */
+  failedStep?: ActivateStep;
+  /** The specific ad set or ad id that failed to activate, when failedStep is "ad_set" or "ad". */
+  failedObjectId?: string;
+  /** Plain-enough message (Meta's own Graph API error text) - the caller is responsible for user-facing phrasing. */
+  error?: string;
+}
+
+async function getCampaignStatus(config: Pick<MetaClientConfig, "accessToken">, campaignId: string): Promise<string | undefined> {
+  const result = await graphGet<{ id: string; status?: string }>(`/${campaignId}`, config.accessToken, {
+    fields: "id,status",
+  });
+  return result.status;
+}
+
+/**
+ * Turns an existing campaign fully on: the campaign itself, then every ad
+ * set under it, then every ad under those ad sets, in that order - campaign
+ * first, matching the launch endpoint's own go-live sequencing
+ * (lib/campaignLaunch.ts). Looks up the campaign's real current ad set(s)
+ * and ad(s) fresh on every call rather than trusting anything the model
+ * passed in, and checks each object's own current status before touching
+ * it - something already ACTIVE (e.g. a retry after a previous attempt got
+ * partway through) is left as-is rather than re-sent or treated as an
+ * error. That same status check is what makes a retry after a partial
+ * failure trivial: calling this again with the same campaignId just picks
+ * up wherever it left off, with no separate resume parameters needed.
+ *
+ * Never throws for an ordinary API failure partway through - returns which
+ * level failed and why instead, so the caller
+ * (app/api/meta/confirm-action/route.ts) can report exactly what's on and
+ * what isn't, and offer a retry. Whatever already succeeded is left exactly
+ * as it is - this never tries to roll anything back to PAUSED.
+ */
+export async function activateCampaignBundle(
+  config: MetaClientConfig,
+  campaignId: string,
+): Promise<ActivateCampaignBundleResult> {
+  const errorMessage = (error: unknown) => (error instanceof MetaApiError ? error.message : String(error));
+
+  let campaignStatus: string | undefined;
+  try {
+    campaignStatus = await getCampaignStatus(config, campaignId);
+  } catch (error) {
+    return {
+      campaignId,
+      campaignActivated: false,
+      adSetIds: [],
+      activatedAdSetIds: [],
+      adIds: [],
+      activatedAdIds: [],
+      failedStep: "campaign",
+      error: errorMessage(error),
+    };
+  }
+
+  if (campaignStatus !== "ACTIVE") {
+    try {
+      await updateCampaign(config, campaignId, { status: "ACTIVE" });
+    } catch (error) {
+      return {
+        campaignId,
+        campaignActivated: false,
+        adSetIds: [],
+        activatedAdSetIds: [],
+        adIds: [],
+        activatedAdIds: [],
+        failedStep: "campaign",
+        error: errorMessage(error),
+      };
+    }
+  }
+
+  let adSets: Array<{ id: string; status?: string }>;
+  try {
+    const result = await listAdSets(config, { campaignId });
+    adSets = result.data as Array<{ id: string; status?: string }>;
+  } catch (error) {
+    return {
+      campaignId,
+      campaignActivated: true,
+      adSetIds: [],
+      activatedAdSetIds: [],
+      adIds: [],
+      activatedAdIds: [],
+      failedStep: "ad_set",
+      error: errorMessage(error),
+    };
+  }
+  const adSetIds = adSets.map((adSet) => adSet.id);
+  const activatedAdSetIds: string[] = [];
+  for (const adSet of adSets) {
+    if (adSet.status === "ACTIVE") {
+      activatedAdSetIds.push(adSet.id);
+      continue;
+    }
+    try {
+      await updateAdSet(config, adSet.id, { status: "ACTIVE" });
+      activatedAdSetIds.push(adSet.id);
+    } catch (error) {
+      return {
+        campaignId,
+        campaignActivated: true,
+        adSetIds,
+        activatedAdSetIds,
+        adIds: [],
+        activatedAdIds: [],
+        failedStep: "ad_set",
+        failedObjectId: adSet.id,
+        error: errorMessage(error),
+      };
+    }
+  }
+
+  let ads: Array<{ id: string; status?: string }>;
+  try {
+    const result = await listAds(config, { campaignId });
+    // listAds's return type is narrowed by its own destination_url mapping (see listAds
+    // above) in a way that loses the underlying Record<string, unknown> fields statically,
+    // even though id/status are always actually present at runtime (AD_FIELDS includes
+    // them) - route through unknown rather than assert a type TS can't verify overlaps.
+    ads = result.data as unknown as Array<{ id: string; status?: string }>;
+  } catch (error) {
+    return {
+      campaignId,
+      campaignActivated: true,
+      adSetIds,
+      activatedAdSetIds,
+      adIds: [],
+      activatedAdIds: [],
+      failedStep: "ad",
+      error: errorMessage(error),
+    };
+  }
+  const adIds = ads.map((ad) => ad.id);
+  const activatedAdIds: string[] = [];
+  for (const ad of ads) {
+    if (ad.status === "ACTIVE") {
+      activatedAdIds.push(ad.id);
+      continue;
+    }
+    try {
+      await updateAdStatus(config, ad.id, "ACTIVE");
+      activatedAdIds.push(ad.id);
+    } catch (error) {
+      return {
+        campaignId,
+        campaignActivated: true,
+        adSetIds,
+        activatedAdSetIds,
+        adIds,
+        activatedAdIds,
+        failedStep: "ad",
+        failedObjectId: ad.id,
+        error: errorMessage(error),
+      };
+    }
+  }
+
+  return { campaignId, campaignActivated: true, adSetIds, activatedAdSetIds, adIds, activatedAdIds };
+}

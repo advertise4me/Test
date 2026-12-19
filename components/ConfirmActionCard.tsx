@@ -419,6 +419,78 @@ export default function ConfirmActionCard({
     );
   }
 
+  // activate_campaign turns an already-built, currently-paused campaign
+  // fully on (campaign + every ad set + every ad) - a distinct, plainer
+  // card than the 3-object launch review above, since there's nothing new
+  // being built here, just real spend starting on something that already
+  // exists. Every field is action.activateBundle, derived server-side
+  // (lib/activateCampaignCardFields.ts) from the real budget the model
+  // looked up - never restated independently here.
+  if (action.activateBundle) {
+    const { campaignName, budgetLabel } = action.activateBundle;
+    return (
+      <div
+        className="mt-2 rounded-[var(--db-radius-card)] p-[var(--db-card-padding)]"
+        style={{ background: "var(--db-surface)", border: "var(--db-border-width) solid var(--db-warning-bg)" }}
+      >
+        <div className="mb-3 flex items-center gap-2">
+          <AlertTriangle size={18} strokeWidth={dashboardIconStrokeWidth} color="var(--db-warning-text)" />
+          <p className="text-[15px] font-semibold" style={{ color: "var(--db-text-primary)" }}>
+            Turn this campaign on?
+          </p>
+        </div>
+
+        <dl className="mb-3 space-y-1.5 text-[14px]">
+          <div className="flex justify-between gap-3">
+            <dt style={{ color: "var(--db-text-secondary)" }}>Campaign</dt>
+            <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+              {campaignName}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt style={{ color: "var(--db-text-secondary)" }}>Budget</dt>
+            <dd className="text-right font-medium" style={{ color: "var(--db-text-primary)" }}>
+              {budgetLabel}
+            </dd>
+          </div>
+        </dl>
+
+        <div
+          className="mb-3 flex items-start gap-2 rounded-[var(--db-radius-pill)] p-3 text-[13px] font-semibold"
+          style={{ background: "var(--db-warning-bg)", color: "var(--db-warning-text)" }}
+        >
+          <DollarSign size={16} strokeWidth={dashboardIconStrokeWidth} className="mt-0.5 shrink-0" />
+          <span>This will start spending up to {budgetLabel} on your Meta ad account immediately.</span>
+        </div>
+
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => send("confirm")}
+            disabled={working !== null}
+            className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+            style={{ background: "var(--db-accent)" }}
+          >
+            {working === "confirm" ? "Turning on…" : "Turn it on"}
+          </button>
+          <button
+            type="button"
+            onClick={() => send("cancel")}
+            disabled={working !== null}
+            className="rounded-[var(--db-radius-pill)] px-4 py-2 text-sm font-medium disabled:opacity-50"
+            style={{
+              background: "var(--db-surface-2)",
+              color: "var(--db-text-primary)",
+              border: "var(--db-border-width) solid var(--db-border)",
+            }}
+          >
+            {working === "cancel" ? "Cancelling…" : "Cancel"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   // Spend-affecting actions (create/edit/launch/budget change on a campaign
   // or ad set - see lib/metaWriteGate.ts's spendAffecting flag) get the
   // formal spend-approval sheet: the exact required fields and copy, plus
